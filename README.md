@@ -70,6 +70,10 @@ For TREC evaluation, use `index.batch_search(include_documents=False)` or
 `scrydb batch-search --scores-only` (environment variable `SCRYDB_SCORES_ONLY`).
 Hits retain their IDs and ranking fields. The default includes the full document.
 
+Install `scrydb[fast-json]` and pass `fast_json=True` to `Index.open()` or
+`Snapshot.open()` to decode stored payloads with msgspec. Values that need
+Python's JSON extensions use the standard decoder.
+
 An application that already has a query vector can supply it to interactive
 search. Use the same model, revision, and query prompt that produced the
 document retrieval space. A supplied vector serves both dense stages.

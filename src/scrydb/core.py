@@ -364,10 +364,28 @@ class SentenceEmbedding:
 # Read-only mapping views over the `documents` / `queries` tables
 # ===========================================================================
 
+def _fast_payload_decoder():
+    try:
+        import msgspec
+    except ImportError as exc:
+        raise ImportError("Install scrydb[fast-json] to use fast_json=True") from exc
+    decode = msgspec.json.Decoder().decode
+
+    def loads(payload):
+        try:
+            return decode(payload)
+        except (msgspec.DecodeError, UnicodeError, RecursionError):
+            # Older databases can contain Python JSON extensions such as NaN.
+            return json.loads(payload)
+
+    return loads
+
+
 class _PayloadTable(Mapping):
     """Read-only ``{id: payload_dict}`` view over a ``(id, payload)`` table."""
 
-    def __init__(self, conn: sqlite3.Connection, table: str):
+    def __init__(self, conn: sqlite3.Connection, table: str, decode):
+        self._decode = decode
         self._conn = conn
         self._table = table
 
@@ -378,7 +396,7 @@ class _PayloadTable(Mapping):
         row = cur.fetchone()
         if row is None:
             raise KeyError(item_id)
-        return json.loads(row[0])
+        return self._decode(row[0])
 
     def __iter__(self) -> Iterator[str]:
         cur = self._conn.execute(f"SELECT id FROM {self._table}")
@@ -549,10 +567,12 @@ class Index:
             self._load_vec_extension(vec_ext_path)
 
     @classmethod
-    def open(cls, db_path: "str | Path" = "idx.db", vec_ext_path: "str | None" = "auto") -> "Index":
+    def open(cls, db_path: "str | Path" = "idx.db", vec_ext_path: "str | None" = "auto", *, fast_json=False) -> "Index":
         """Open (creating if needed) an index at *db_path*. Mirrors
         ``sqlite3.connect``/``pathlib.Path.open``: the one obvious entry
         point.
+
+        Set *fast_json* to use the optional msgspec decoder for stored payloads.
 
         *vec_ext_path* controls the ``sqlite-vec`` extension used for
         binary/int8/float vector search:
@@ -566,7 +586,10 @@ class Index:
         - ``None`` -- skip loading it; semantic/hybrid search and rerank
           are unavailable, but lexical (BM25) search still works.
         """
-        return cls(db_path=db_path, vec_ext_path=vec_ext_path)
+        decode = _fast_payload_decoder() if fast_json else cls._decode_payload
+        index = cls(db_path=db_path, vec_ext_path=vec_ext_path)
+        index._decode_payload = decode
+        return index
 
     def __enter__(self) -> "Index":
         return self
@@ -591,12 +614,12 @@ class Index:
     @property
     def documents(self) -> _PayloadTable:
         """Read-only mapping ``{doc_id: document_dict}``."""
-        return _PayloadTable(self.conn, "documents")
+        return _PayloadTable(self.conn, "documents", self._decode_payload)
 
     @property
     def queries(self) -> _PayloadTable:
         """Read-only mapping ``{query_id: query_dict}``."""
-        return _PayloadTable(self.conn, "queries")
+        return _PayloadTable(self.conn, "queries", self._decode_payload)
 
     @property
     def document_embeddings(self) -> _EmbeddingTable:
@@ -977,7 +1000,7 @@ class Index:
         # a schema write. Custom field names can differ between query rows.
         column = "text_field" if has_field_column else "'text'"
         row = self.conn.execute(f"SELECT payload, {column} FROM queries WHERE id=?", (query_id,)).fetchone()
-        return json.loads(row[0]).get(row[1]) if row else None
+        return self._decode_payload(row[0]).get(row[1]) if row else None
 
     def _resolve_query_ids(self, queries: "str | list[str] | None") -> list[str]:
         if queries is None:
@@ -1013,7 +1036,7 @@ class Index:
             (column, pre, post, ellipsis, max_tokens, q, limit),
         )
         return [
-            SearchResult(id=doc_id, snippet=snippet_text, document=json.loads(payload))
+            SearchResult(id=doc_id, snippet=snippet_text, document=self._decode_payload(payload))
             for doc_id, payload, snippet_text in cur.fetchall()
         ]
 
@@ -1039,7 +1062,7 @@ class Index:
             (column, pre, post, q, limit),
         )
         return [
-            SearchResult(id=doc_id, highlight=highlighted_text, document=json.loads(payload))
+            SearchResult(id=doc_id, highlight=highlighted_text, document=self._decode_payload(payload))
             for doc_id, payload, highlighted_text in cur.fetchall()
         ]
 
@@ -1179,12 +1202,11 @@ class Index:
             payloads.update(self.conn.execute(
                 f"SELECT id, {column} FROM documents WHERE id IN ({placeholders})", group
             ))
+        found = ((doc_id, extra) for doc_id, extra in hits if doc_id in payloads)
         if not include_documents:
-            return [SearchResult(id=doc_id, **extra) for doc_id, extra in hits if doc_id in payloads]
-        return [
-            SearchResult(id=doc_id, document=self._decode_payload(payloads[doc_id]), **extra)
-            for doc_id, extra in hits if doc_id in payloads
-        ]
+            return [SearchResult(id=doc_id, **extra) for doc_id, extra in found]
+        return [SearchResult(id=doc_id, document=self._decode_payload(payloads[doc_id]), **extra)
+                for doc_id, extra in found]
 
     # -- sqlite-vec search internals ----------------------------------------
 
