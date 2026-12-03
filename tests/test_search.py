@@ -1,4 +1,5 @@
 import sqlite3
+from importlib.util import find_spec
 
 import numpy as np
 import pytest
@@ -155,3 +156,37 @@ def test_write_trec_and_to_dataframe(index, tmp_path):
     df = run.to_dataframe()
     assert isinstance(df, pd.DataFrame)
     assert {"query_id", "rank", "id"}.issubset(df.columns)
+
+
+def test_snapshot_keeps_the_published_search_results(index, tmp_path):
+    from scrydb import Snapshot
+
+    options = dict(mode="hybrid", rerank="float")
+    expected = index.batch_search("q0", **options)
+    Snapshot.build(index, tmp_path / "first")
+    index.update_metadata({"d0": {"reviewed": True}})
+    index.optimize_fts()
+    assert index.documents["d0"]["reviewed"] is True
+
+    with Snapshot.open(tmp_path / "first") as reader:
+        assert reader.search("cats and dogs", query_embedding=_vec(0), **options) == expected["q0"]
+        assert "reviewed" not in reader.documents["d0"]
+        scores = reader.batch_search("q0", include_documents=False, **options)
+        expected.write_trec(tmp_path / "full.run")
+        scores.write_trec(tmp_path / "scores.run")
+        assert (tmp_path / "scores.run").read_bytes() == (tmp_path / "full.run").read_bytes()
+        with pytest.raises(sqlite3.OperationalError):
+            reader.update_metadata({"d0": {"reviewed": False}})
+
+
+def test_mapped_neighbors_return_original_scores_and_documents(index, tmp_path):
+    pytest.importorskip("usearch")
+    from scrydb import Snapshot
+
+    queries = [_vec(0), _vec(1)]
+    expected = [index.search("", mode="semantic", precision="float", query_embedding=q) for q in queries]
+    Snapshot.build(index, tmp_path / "graph", ann=True)
+    fast_json = find_spec("msgspec") is not None
+    with Snapshot.open(tmp_path / "graph", fast_json=fast_json) as first, Snapshot.open(tmp_path / "graph") as second:
+        assert first.nearest_batch(queries) == expected
+        assert second.nearest(queries[0]) == expected[0]
