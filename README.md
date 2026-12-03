@@ -66,6 +66,10 @@ edit. For custom fields, pass the same `id_field`, `text_field`, and
 edits, run `scrydb optimize --db index.db` or `index.optimize_fts()` to
 merge the full-text index segments.
 
+For TREC evaluation, use `index.batch_search(include_documents=False)` or
+`scrydb batch-search --scores-only` (environment variable `SCRYDB_SCORES_ONLY`).
+Hits retain their IDs and ranking fields. The default includes the full document.
+
 An application that already has a query vector can supply it to interactive
 search. Use the same model, revision, and query prompt that produced the
 document retrieval space. A supplied vector serves both dense stages.

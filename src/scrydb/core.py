@@ -892,6 +892,7 @@ class Index:
         bm25_k1: "float | None" = None,
         *,
         bm25_text_weight: "float | None" = None,
+        include_documents: bool = True,
     ) -> Run:
         """Run many stored queries, return a :class:`Run`.
 
@@ -901,6 +902,8 @@ class Index:
 
         Parameters
         ----------
+        include_documents:
+            Set to False to return IDs, scores and ranks for evaluation without loading document payloads.
         queries:
             ``None`` (default) evaluates every query in :attr:`queries` —
             the common case for producing a TREC run. Otherwise a single
@@ -945,7 +948,7 @@ class Index:
             else:
                 raise ValueError(f"Unknown mode {mode!r}; expected 'lexical', 'semantic', or 'hybrid'.")
 
-            run[query_id] = self._materialize(ranked, top_k)
+            run[query_id] = self._materialize(ranked, top_k, include_documents=include_documents)
         return run
 
     def _has_query_text_field(self) -> bool:
@@ -1153,17 +1156,20 @@ class Index:
             for doc_id in ranked_ids
         ]
 
-    def _materialize(self, ranked, limit: int) -> list[SearchResult]:
+    def _materialize(self, ranked, limit: int, *, include_documents=True) -> list[SearchResult]:
         hits = ranked[:limit]
         ids = [doc_id for doc_id, _ in hits]
         payloads = {}
+        column = "payload" if include_documents else "NULL"
         # Older SQLite builds allow at most 999 bound variables in a statement.
         for start in range(0, len(ids), 900):
             group = ids[start:start + 900]
             placeholders = ",".join(["?"] * len(group))
             payloads.update(self.conn.execute(
-                f"SELECT id, payload FROM documents WHERE id IN ({placeholders})", group
+                f"SELECT id, {column} FROM documents WHERE id IN ({placeholders})", group
             ))
+        if not include_documents:
+            return [SearchResult(id=doc_id, **extra) for doc_id, extra in hits if doc_id in payloads]
         return [
             SearchResult(id=doc_id, document=json.loads(payloads[doc_id]), **extra)
             for doc_id, extra in hits if doc_id in payloads

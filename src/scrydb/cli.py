@@ -131,7 +131,7 @@ def _run_batch_search(index: Index, args: argparse.Namespace):
         f"(mode={args.mode!r}, precision={args.precision!r}, rerank={args.rerank!r})",
         file=sys.stderr,
     )
-    run = index.batch_search(**_search_options(args))
+    run = index.batch_search(**_search_options(args), include_documents=not args.scores_only)
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     run.write_trec(out, tag=args.tag)
@@ -222,6 +222,12 @@ def _add_field_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_scores_only(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--scores-only", action="store_true",
+                        default=_env("SCRYDB_SCORES_ONLY", "false").lower() in ("1", "true", "yes"),
+                        help="Skip loading document payloads for TREC export (env: SCRYDB_SCORES_ONLY)")
+
+
 def _add_search_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--rerank-depth", type=int, default=int(_env("SCRYDB_RERANK_DEPTH", "200")),
                         help="First-stage candidates available for reranking")
@@ -276,6 +282,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch = sub.add_parser("batch-search", help="Run every stored query, write a TREC run file")
     _add_db_arg(p_batch)
     _add_model_arg(p_batch)
+    _add_scores_only(p_batch)
     _add_search_args(p_batch)
     p_batch.add_argument("--output", default=_env("SCRYDB_OUTPUT", "run.trec"), help="env: SCRYDB_OUTPUT")
     p_batch.add_argument("--tag", default=_env("SCRYDB_TAG", "scrydb"), help="env: SCRYDB_TAG")
@@ -289,6 +296,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_db_arg(p_auto)
     _add_model_arg(p_auto)
     _add_field_args(p_auto)
+    _add_scores_only(p_auto)
     _add_search_args(p_auto)
     p_auto.add_argument(
         "--documents", default=_env("SCRYDB_DOCUMENTS", "documents.jsonl"), help="env: SCRYDB_DOCUMENTS"
