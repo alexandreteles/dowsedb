@@ -32,7 +32,6 @@ dependencies = [
 
 [project.optional-dependencies]
 fast-search = ["numba>=0.60"]
-ann = ["usearch>=2.19.10,<3"]
 fast-json = []  # Kept for callers that already request this extra.
 dense = ["sentence-transformers>=3.0"]
 eval = ["pandas>=1.5"]

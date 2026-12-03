@@ -109,11 +109,6 @@ with Snapshot.open("snapshot-001") as reader:
     hits = reader.search("lung development")
 ```
 
-For approximate search, install `scrydb[ann]`, index documents with float
-embeddings, and build the snapshot with `ann=True`. Use
-`reader.nearest(vector, top_k=10)` for one query or
-`reader.nearest_batch(vectors)` for a batch.
-
 ## Installing
 
 ```bash
