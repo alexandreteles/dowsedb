@@ -43,7 +43,7 @@ loaded from the ``sqlite-vec`` PyPI package -- a pure pip dependency with
 prebuilt wheels for Linux/macOS/Windows, so no C compiler is required at
 install time.
 
-Requires: numpy, tqdm, sqlite-vec, pandas (for ``to_dataframe``),
+Requires: numpy, tqdm, sqlite-vec, msgspec (on CPython), pandas (for ``to_dataframe``),
 sentence-transformers (only exercised when a model is attached or
 precomputed embeddings are indexed/searched).
 """
@@ -364,18 +364,20 @@ class SentenceEmbedding:
 # Read-only mapping views over the `documents` / `queries` tables
 # ===========================================================================
 
-def _fast_payload_decoder():
+def _json_decoder():
     try:
         import msgspec
-    except ImportError as exc:
-        raise ImportError("Install scrydb[fast-json] to use fast_json=True") from exc
-    decode = msgspec.json.Decoder().decode
+    except ImportError:
+        return json.loads
 
     def loads(payload):
+        if not isinstance(payload, str):
+            # json.loads detects the encoding of BLOBs and checks custom text factory types.
+            return json.loads(payload)
         try:
-            return decode(payload)
+            return msgspec.json.decode(payload)
         except (msgspec.DecodeError, UnicodeError, RecursionError):
-            # Older databases can contain Python JSON extensions such as NaN.
+            # Preserve Python JSON extensions, accepted encodings, and parse errors.
             return json.loads(payload)
 
     return loads
@@ -479,7 +481,7 @@ class _EmbeddingTable(Mapping):
 # so the caller never has to name a storage format.
 # ===========================================================================
 
-def _rows_from(source: "str | Path | Iterable[dict]") -> Iterator[dict]:
+def _rows_from(source: "str | Path | Iterable[dict]", decode) -> Iterator[dict]:
     """Yield dict rows from *source*.
 
     *source* may be a path to a UTF-8 JSONL file, or any iterable of
@@ -491,7 +493,7 @@ def _rows_from(source: "str | Path | Iterable[dict]") -> Iterator[dict]:
     """
     if isinstance(source, (str, Path)):
         with Path(source).open(encoding="utf-8") as lines:
-            yield from (json.loads(line) for line in lines if line.strip())
+            yield from (decode(line) for line in lines if line.strip())
         return
     if hasattr(source, "columns") and callable(getattr(source, "itertuples", None)):
         columns = list(source.columns)
@@ -548,7 +550,7 @@ class Index:
             results = index.search("...", mode="hybrid", rerank=True)
     """
 
-    _decode_payload = staticmethod(json.loads)
+    _decode_payload = staticmethod(_json_decoder())
 
     def __init__(self, db_path: "str | Path" = "idx.db", vec_ext_path: "str | None" = "auto"):
         self.db_path = db_path
@@ -567,12 +569,12 @@ class Index:
             self._load_vec_extension(vec_ext_path)
 
     @classmethod
-    def open(cls, db_path: "str | Path" = "idx.db", vec_ext_path: "str | None" = "auto", *, fast_json=False) -> "Index":
+    def open(cls, db_path: "str | Path" = "idx.db", vec_ext_path: "str | None" = "auto", *, fast_json=True) -> "Index":
         """Open (creating if needed) an index at *db_path*. Mirrors
         ``sqlite3.connect``/``pathlib.Path.open``: the one obvious entry
         point.
 
-        Set *fast_json* to use the optional msgspec decoder for stored payloads.
+        Set *fast_json* to False to use the standard JSON decoder for this reader.
 
         *vec_ext_path* controls the ``sqlite-vec`` extension used for
         binary/int8/float vector search:
@@ -586,9 +588,9 @@ class Index:
         - ``None`` -- skip loading it; semantic/hybrid search and rerank
           are unavailable, but lexical (BM25) search still works.
         """
-        decode = _fast_payload_decoder() if fast_json else cls._decode_payload
         index = cls(db_path=db_path, vec_ext_path=vec_ext_path)
-        index._decode_payload = decode
+        if not fast_json:
+            index._decode_payload = json.loads
         return index
 
     def __enter__(self) -> "Index":
@@ -693,7 +695,7 @@ class Index:
         replacement are removed. Each batch commits atomically.
         """
         self._index_rows(
-            _rows_from(source),
+            _rows_from(source, self._decode_payload),
             table="documents",
             id_field=id_field,
             text_field=text_field,
@@ -724,7 +726,7 @@ class Index:
         happens automatically whenever rows carry ``embedding_field``.
         """
         self._index_rows(
-            _rows_from(source),
+            _rows_from(source, self._decode_payload),
             table="queries",
             id_field=id_field,
             text_field=text_field,

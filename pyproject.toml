@@ -23,6 +23,7 @@ classifiers = [
     "Topic :: Database",
 ]
 dependencies = [
+    "msgspec>=0.18.6; implementation_name == 'cpython'",
     "numpy>=1.22",
     "tqdm>=4.60",
     "sqlite-vec>=0.1.0",
@@ -30,7 +31,7 @@ dependencies = [
 
 [project.optional-dependencies]
 ann = ["usearch>=2.19.10,<3"]
-fast-json = ["msgspec>=0.18.6"]
+fast-json = []  # Kept for callers that already request this extra.
 dense = ["sentence-transformers>=3.0"]
 eval = ["pandas>=1.5"]
 test = ["pytest>=7"]

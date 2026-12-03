@@ -71,9 +71,10 @@ TREC file. Pass `--no-scores-only` or set `SCRYDB_SCORES_ONLY=false` to read
 the payloads during export. Python's `index.batch_search()` returns the full
 document by default. Pass `include_documents=False` for IDs and ranking fields.
 
-Install `scrydb[fast-json]` and pass `fast_json=True` to `Index.open()` or
-`Snapshot.open()` to decode stored payloads with msgspec. Values that need
-Python's JSON extensions use the standard decoder.
+On CPython, ScryDB installs msgspec and uses it to read JSONL and stored
+payloads. The standard decoder handles Python JSON extensions such as
+`NaN` and `Infinity`. To use the standard decoder for every read, pass
+`fast_json=False` to `Index.open()` or `Snapshot.open()`.
 
 An application that already has a query vector can supply it to interactive
 search. Use the same model, revision, and query prompt that produced the

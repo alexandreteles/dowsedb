@@ -5,7 +5,7 @@ addition to the Python environment. Run these commands from the repository
 root. Each preparation command creates a new output directory.
 
 ```sh
-python -m pip install '.[ann,fast-json,dense]' 'usearch==2.26.6' 'sqlite-vec==0.1.9' \
+python -m pip install '.[ann,dense]' 'usearch==2.26.6' 'sqlite-vec==0.1.9' \
     'chromadb==1.5.9' 'vectorlite-py==0.2.0' 'msgspec==0.23.0' h5py
 curl -fLO https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/scifact.zip
 unzip -q scifact.zip
@@ -47,6 +47,9 @@ depths 64 and 128. All three HNSW implementations use 16 neighbors and a
 construction depth of 128. Vectorlite uses a resident graph and joins results
 to the SQLite payload table.
 
-`workloads.py` checks returned hits or TREC bytes after every timed trial.
+`workloads.py` compares the default JSON decoder with `fast_json=False`
+for stored document reads and JSONL ingestion. It checks indexed documents
+and float vectors for both the SciFact corpus and 1,024 rows with embeddings.
+It also checks returned hits or TREC bytes after the paired search trials.
 It uses scratch copies for metadata writes and FTS compaction. It also
 reports the one-time costs of encoding 16 queries and merging FTS segments.

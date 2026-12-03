@@ -9,6 +9,7 @@ from pathlib import Path
 from time import perf_counter
 
 import chromadb
+import msgspec
 import numpy as np
 import vectorlite_py
 
@@ -43,7 +44,7 @@ def vectorlite_query(conn, depth, vector):
     rows = conn.execute("SELECT d.id,d.payload,a.distance FROM ann AS a CROSS JOIN live.documents AS d "
                         "WHERE knn_search(a.embedding,knn_param(?,10,?)) AND d.rowid=a.rowid ORDER BY a.distance",
                         (vector.tobytes(), depth))
-    return [dict(id=i, document=json.loads(p), cosine_similarity=1.0 - dist) for i, p, dist in rows]
+    return [dict(id=i, document=msgspec.json.decode(p), cosine_similarity=1.0 - dist) for i, p, dist in rows]
 
 
 def measure_singles(method, unpack, queries, truth, docs):

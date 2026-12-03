@@ -1,5 +1,4 @@
 import sqlite3
-from importlib.util import find_spec
 
 import numpy as np
 import pytest
@@ -162,6 +161,7 @@ def test_snapshot_keeps_the_published_search_results(index, tmp_path):
     from scrydb import Snapshot
 
     options = dict(mode="hybrid", rerank="float")
+    index.update_metadata({"d0": {"limit": float("inf")}})
     expected = index.batch_search("q0", **options)
     Snapshot.build(index, tmp_path / "first")
     index.update_metadata({"d0": {"reviewed": True}})
@@ -169,6 +169,7 @@ def test_snapshot_keeps_the_published_search_results(index, tmp_path):
     assert index.documents["d0"]["reviewed"] is True
 
     with Snapshot.open(tmp_path / "first") as reader:
+        assert reader.documents["d0"]["limit"] == float("inf")
         assert reader.search("cats and dogs", query_embedding=_vec(0), **options) == expected["q0"]
         assert "reviewed" not in reader.documents["d0"]
         scores = reader.batch_search("q0", include_documents=False, **options)
@@ -186,7 +187,6 @@ def test_mapped_neighbors_return_original_scores_and_documents(index, tmp_path):
     queries = [_vec(0), _vec(1)]
     expected = [index.search("", mode="semantic", precision="float", query_embedding=q) for q in queries]
     Snapshot.build(index, tmp_path / "graph", ann=True)
-    fast_json = find_spec("msgspec") is not None
-    with Snapshot.open(tmp_path / "graph", fast_json=fast_json) as first, Snapshot.open(tmp_path / "graph") as second:
+    with Snapshot.open(tmp_path / "graph") as first, Snapshot.open(tmp_path / "graph", fast_json=False) as second:
         assert first.nearest_batch(queries) == expected
         assert second.nearest(queries[0]) == expected[0]

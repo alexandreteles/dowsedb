@@ -39,16 +39,23 @@ def read_documents(index, docs):
     return [index.documents[d["id"]] for d in docs]
 
 
+def index_jsonl(path, id_field, fast_json):
+    with TemporaryDirectory() as tmp, Index.open(Path(tmp) / "index.db", fast_json=fast_json) as index:
+        elapsed, _ = timed(index.index_documents, path, id_field=id_field)
+        vectors = {key: value.tobytes() for key, value in index.document_embeddings.items()}
+        return elapsed, (dict(index.documents), vectors)
+
+
 def retrieval(tmp, live, docs):
     options = dict(mode="semantic", rerank="float", rerank_depth=150, top_k=100)
     Snapshot.build(live, tmp / "exact")
-    with Snapshot.open(tmp / "exact") as frozen, Index.open(live.db_path, fast_json=True) as fast:
+    with Snapshot.open(tmp / "exact") as frozen, Index.open(live.db_path, fast_json=False) as stdlib:
         compare("exact rerank", live=partial(timed, live.batch_search, **options),
                 snapshot=partial(timed, frozen.batch_search, **options))
-        compare("read documents", stdlib=partial(timed, read_documents, live, docs),
-                msgspec=partial(timed, read_documents, fast, docs))
-        compare("lexical top 100", stdlib=partial(timed, live.batch_search, top_k=100),
-                msgspec=partial(timed, fast.batch_search, top_k=100))
+        compare("read documents", stdlib=partial(timed, read_documents, stdlib, docs),
+                msgspec=partial(timed, read_documents, live, docs))
+        compare("lexical top 100", stdlib=partial(timed, stdlib.batch_search, top_k=100),
+                msgspec=partial(timed, live.batch_search, top_k=100))
 
     def trec(include_documents):
         path = tmp / "timed.trec"
@@ -108,14 +115,22 @@ def edits(scratch, docs, vectors):
 
 def measure(root, source, tmp, model):
     docs = json.loads((root / "docs.json").read_text())
+    vectors = np.load(root / "docs.npy", mmap_mode="r")
     queries = scifact_queries(source)
+    embedded = tmp / "embedded.jsonl"
+    with embedded.open("w", encoding="utf-8") as output:
+        for doc, vector in zip(docs[:1024], vectors):
+            print(json.dumps(dict(doc, emb=vector.tolist()), ensure_ascii=False), file=output)
+    for path, key in ((source / "corpus.jsonl", "_id"), (embedded, "id")):
+        compare(f"index {path.name}", stdlib=partial(index_jsonl, path, key, False),
+                msgspec=partial(index_jsonl, path, key, True))
     scratch = tmp / "queries.db"
     shutil.copyfile(root / "live.db", scratch)
     with Index.open(scratch) as live:
         live.index_queries(dict(q, emb=v) for q, v in zip(queries, np.load(root / "queries.npy")))
         retrieval(tmp, live, docs)
         interactive(live, queries, model)
-    edits(scratch, docs, np.load(root / "docs.npy", mmap_mode="r"))
+    edits(scratch, docs, vectors)
 
 
 if __name__ == "__main__":
