@@ -14,6 +14,7 @@ run -e`` is the natural way to configure a container.
 Subcommands
 -----------
     scrydb index          -- index documents and/or queries into a database
+    scrydb optimize        -- merge full-text index segments after bulk edits
     scrydb search          -- run one ad-hoc query, print JSON results
     scrydb batch-search    -- run every stored query, write a TREC run file
     scrydb auto             -- environment-driven pipeline: index whatever
@@ -92,6 +93,12 @@ def cmd_index(args: argparse.Namespace) -> int:
         return 1
     with _open_index(args.db, args.model) as index:
         _index_files(index, args, args.documents, args.queries)
+    return 0
+
+
+def cmd_optimize(args: argparse.Namespace) -> int:
+    with Index.open(args.db, vec_ext_path=None) as index:
+        index.optimize_fts()
     return 0
 
 
@@ -254,6 +261,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_index.add_argument("--documents", default=_env("SCRYDB_DOCUMENTS"), help="JSONL path (env: SCRYDB_DOCUMENTS)")
     p_index.add_argument("--queries", default=_env("SCRYDB_QUERIES"), help="JSONL path (env: SCRYDB_QUERIES)")
     p_index.set_defaults(func=cmd_index)
+
+    p_optimize = sub.add_parser("optimize", help="Merge full-text index segments after bulk edits")
+    _add_db_arg(p_optimize)
+    p_optimize.set_defaults(func=cmd_optimize)
 
     p_search = sub.add_parser("search", help="Run one ad-hoc query, print JSON results")
     _add_db_arg(p_search)

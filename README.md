@@ -60,7 +60,13 @@ For lexical and hybrid search, `bm25_text_weight` sets the FTS5 weight of the
 indexed text column (default 0.9). FTS5 fixes its BM25 constants at
 `k1=1.2` and `b=0.75`.
 
-#An application that already has a query vector can supply it to interactive
+#Use `index.update_metadata({"d1": {"reviewed": True}})` for a payload-only
+edit. For custom fields, pass the same `id_field`, `text_field`, and
+`embedding_field` used to index the documents. After a large set of text
+edits, run `scrydb optimize --db index.db` or `index.optimize_fts()` to
+merge the full-text index segments.
+
+An application that already has a query vector can supply it to interactive
 search. Use the same model, revision, and query prompt that produced the
 document retrieval space. A supplied vector serves both dense stages.
 

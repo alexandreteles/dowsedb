@@ -56,6 +56,7 @@ import re
 import sqlite3
 import warnings
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
 from itertools import islice, repeat
 from pathlib import Path
 from typing import Any, Iterator
@@ -120,6 +121,18 @@ _SCORE_FIELD = {
 # numpy dtype used to decode a precision's stored embedding blob back into
 # an array (see _EmbeddingTable).
 _NUMPY_DTYPE = {"binary": np.uint8, "int8": np.int8, "float": np.float32}
+
+
+@contextmanager
+def _savepoint(conn):
+    conn.execute("SAVEPOINT scry_edit")
+    try:
+        yield
+    except BaseException:
+        conn.execute("ROLLBACK TO scry_edit")
+        raise
+    finally:
+        conn.execute("RELEASE scry_edit")
 
 
 def _supplied_vectors(value, mode, rerank):
@@ -687,6 +700,30 @@ class Index:
             store_full_embeddings=store_full_embeddings,
             store_int8_embeddings=store_int8_embeddings,
         )
+
+    def optimize_fts(self) -> None:
+        """Merge FTS5 index segments after bulk edits. Run on a writable index."""
+        with _savepoint(self.conn):
+            self.conn.execute("INSERT INTO documents_fts(documents_fts) VALUES ('optimize')")
+
+    def update_metadata(self, updates: Mapping, *, id_field="id", text_field="text", embedding_field="emb") -> None:
+        """Patch top-level document fields in one transaction, preserving indexed text and vectors.
+
+        Map each existing document ID to its metadata changes. Supply the same field
+        names used for indexing. A missing document or invalid patch rolls back the batch.
+        """
+        protected = {id_field, text_field, embedding_field}
+        with _savepoint(self.conn):
+            for doc_id, patch in updates.items():
+                if not isinstance(patch, Mapping) or protected.intersection(patch):
+                    raise ValueError("A metadata patch must be a mapping of non-indexed fields")
+                doc_id = str(doc_id)
+                payload = self.documents[doc_id]
+                if str(payload[id_field]) != doc_id or text_field not in payload:
+                    raise ValueError("Supply the ID and text fields used to index this document")
+                payload.update(patch)
+                self.conn.execute("UPDATE documents SET payload=? WHERE id=?",
+                                  (json.dumps(payload, ensure_ascii=False), doc_id))
 
     def _index_rows(
         self,
