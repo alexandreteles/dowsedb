@@ -44,7 +44,7 @@ def quantize_int8(vector):
 def cosine_distances(rows, query):
     query = query.astype(np.float64)
     norm = np.sqrt(np.sum(query * query))
-    distances = np.ones(len(rows), dtype=np.float32)
+    distances = np.full(len(rows), np.inf, dtype=np.float32)
     for i, row in enumerate(rows):
         dot, squared = 0.0, 0.0
         for j, value in enumerate(row):

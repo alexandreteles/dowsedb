@@ -15,7 +15,7 @@ def workspace(conn):
 
 def unit_rows(rows):
     lengths = np.linalg.norm(rows.astype(np.float64), axis=1, keepdims=True)
-    unit = np.zeros_like(rows)
+    unit = np.full_like(rows, np.nan)
     np.divide(rows, lengths, out=unit, where=np.isfinite(lengths) & (lengths > 0))
     return unit
 
@@ -69,6 +69,7 @@ class FloatMatrix:
                 scores = dot_rows(rows, queries[0])[None, :]
             else:
                 scores = queries @ rows.T
+            np.fmax(scores, -np.inf, out=scores)  # Undefined cosine ranks after every valid score.
             positions = np.stack([winners(row, min(k, len(row))) for row in scores])
             local = np.take_along_axis(scores, positions, axis=1)
             if len(rows) == len(self.rows):

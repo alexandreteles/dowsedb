@@ -55,6 +55,7 @@ from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from functools import wraps
 from itertools import islice, repeat
+from math import isfinite
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -142,6 +143,8 @@ def _normalize_precision(value: str) -> str:
 def _score_from_distance(precision: str, distance: float):
     if precision == "binary":
         return int(round(distance))
+    if distance is None or not isfinite(distance):
+        raise TypeError("Cosine similarity is undefined for a zero or non-finite embedding")
     return 1.0 - distance  # cosine distance -> cosine similarity
 
 
