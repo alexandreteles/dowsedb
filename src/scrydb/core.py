@@ -122,6 +122,17 @@ _SCORE_FIELD = {
 _NUMPY_DTYPE = {"binary": np.uint8, "int8": np.int8, "float": np.float32}
 
 
+def _supplied_vectors(value, mode, rerank):
+    if value is None:
+        return None
+    if mode == "lexical" and not rerank:
+        raise ValueError("query_embedding requires semantic search, hybrid search, or reranking")
+    vector = np.asarray(value, dtype=np.float32)
+    if vector.ndim != 1 or not vector.size or not np.isfinite(vector).all():
+        raise ValueError("query_embedding must be a nonempty, finite, one-dimensional vector")
+    return {"float": vector.tobytes()}
+
+
 def _normalize_precision(value: str) -> str:
     value = _PRECISION_ALIASES.get(value, value)
     if value not in _PRECISIONS:
@@ -751,6 +762,7 @@ class Index:
         bm25_k1: "float | None" = None,
         *,
         bm25_text_weight: "float | None" = None,
+        query_embedding=None,
     ) -> list[SearchResult]:
         """Run one query, return a ranked list of :class:`SearchResult`.
 
@@ -779,6 +791,10 @@ class Index:
             ``precision="binary", rerank="float"`` for Binary >>
             Float/Cosine). With ``mode="hybrid"``, *rerank* applies to the
             semantic side before fusion.
+        query_embedding:
+            Optional float vector from the document encoder's retrieval space.
+            It supplies both dense stages and takes precedence over the attached model.
+            For a vector-only semantic search, pass an empty string as the query.
         raw:
             ``mode="lexical"`` only. If ``True``, *query* is passed to
             FTS5's ``MATCH`` unmodified (advanced syntax the caller wrote
@@ -792,14 +808,16 @@ class Index:
         """
         text_weight = self._bm25_text_weight(bm25_text_weight, bm25_b, bm25_k1)
         rerank_with = self._normalize_rerank(rerank)
+        vectors = _supplied_vectors(query_embedding, mode, rerank_with)
         if mode == "lexical":
             base_limit = rerank_depth if rerank_with else top_k
             ranked = self._lexical_rank(query, limit=base_limit, text_weight=text_weight, raw=raw)
             if rerank_with:
-                ranked = self._rerank_vec(ranked, rerank_with, limit=top_k, query_text=query)
+                ranked = self._rerank_vec(ranked, rerank_with, limit=top_k, query_text=query, vectors=vectors)
         elif mode == "semantic":
             ranked = self._semantic_rank(
                 query_text=query,
+                vectors=vectors,
                 limit=top_k,
                 precision=_normalize_precision(precision),
                 rerank=rerank_with,
@@ -809,6 +827,7 @@ class Index:
             lexical = self._lexical_rank(query, limit=candidate_limit, text_weight=text_weight)
             semantic = self._semantic_rank(
                 query_text=query,
+                vectors=vectors,
                 limit=candidate_limit,
                 precision=_normalize_precision(precision),
                 rerank=rerank_with,

@@ -60,7 +60,16 @@ For lexical and hybrid search, `bm25_text_weight` sets the FTS5 weight of the
 indexed text column (default 0.9). FTS5 fixes its BM25 constants at
 `k1=1.2` and `b=0.75`.
 
-### Search modes, precision, and rerank
+#An application that already has a query vector can supply it to interactive
+search. Use the same model, revision, and query prompt that produced the
+document retrieval space. A supplied vector serves both dense stages.
+
+```python
+hits = index.search("lung development", mode="hybrid", rerank="float",
+                    query_embedding=query_vector)
+```
+
+## Search modes, precision, and rerank
 
 `search()`/`batch_search()` take three orthogonal knobs:
 
