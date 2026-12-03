@@ -509,6 +509,9 @@ def _index_records(rows, id_field, text_field, embedding_field, is_query):
 # Index
 # ===========================================================================
 
+_SNAPSHOT_ID = 0x53435253  # SQLite application_id for a published ScryDB snapshot (SCRS).
+
+
 class Index:
     """A document + query store supporting lexical (FTS5/BM25) and, once a
     model is attached, dense/hybrid search.
@@ -527,15 +530,23 @@ class Index:
             results = index.search("...", mode="hybrid", rerank=True)
     """
 
+    _decode_payload = staticmethod(json.loads)
+
     def __init__(self, db_path: "str | Path" = "idx.db", vec_ext_path: "str | None" = "auto"):
         self.db_path = db_path
         self.conn = sqlite3.connect(db_path)
-        self._model: "SentenceEmbedding | None" = None
+        try:
+            self._configure(vec_ext_path)
+            self._create_tables()
+        except BaseException:
+            self.conn.close()
+            raise
 
+    def _configure(self, vec_ext_path):
+        self._model: "SentenceEmbedding | None" = None
+        self._vec_ext_path = vec_ext_path
         if vec_ext_path is not None:
             self._load_vec_extension(vec_ext_path)
-
-        self._create_tables()
 
     @classmethod
     def open(cls, db_path: "str | Path" = "idx.db", vec_ext_path: "str | None" = "auto") -> "Index":
@@ -1171,7 +1182,7 @@ class Index:
         if not include_documents:
             return [SearchResult(id=doc_id, **extra) for doc_id, extra in hits if doc_id in payloads]
         return [
-            SearchResult(id=doc_id, document=json.loads(payloads[doc_id]), **extra)
+            SearchResult(id=doc_id, document=self._decode_payload(payloads[doc_id]), **extra)
             for doc_id, extra in hits if doc_id in payloads
         ]
 
@@ -1258,22 +1269,24 @@ class Index:
         field = _SCORE_FIELD[precision]
         return [(doc_id, {field: _score_from_distance(precision, distance)}) for doc_id, distance in rows]
 
+    def _candidate_source(self, table, precision):
+        # CROSS JOIN puts the document IDs first, giving vec0 a rowid point lookup.
+        return f"documents AS d CROSS JOIN {table} AS v ON v.rowid = d.rowid", "v.embedding"
+
     def _score_candidates(self, table, precision, expr, value, candidate_ids, limit):
         """Point-read shortlisted embeddings. Filtered vec0 KNN reads the full vector chunks."""
         if limit <= 0 or not candidate_ids:
             return []
         distance_fn = "vec_distance_hamming" if precision == "binary" else "vec_distance_cosine"
+        source, embedding = self._candidate_source(table, precision)
         distances = []
         # Leave room for the query vector on SQLite builds with a 999-variable limit.
         for offset in range(0, len(candidate_ids), 900):
             batch = candidate_ids[offset:offset + 900]
             placeholders = ",".join(["?"] * len(batch))
-            # CROSS JOIN keeps the shortlisted document IDs on the outside of the
-            # loop, giving vec0 a single rowid equality for each candidate.
             distances.extend(self.conn.execute(
-                f"SELECT d.id, {distance_fn}(v.embedding, {expr}) "
-                f"FROM documents AS d CROSS JOIN {table} AS v "
-                f"WHERE d.id IN ({placeholders}) AND v.rowid = d.rowid",
+                f"SELECT d.id, {distance_fn}({embedding}, {expr}) FROM {source} "
+                f"WHERE d.id IN ({placeholders})",
                 [value, *batch],
             ))
         return heapq.nsmallest(limit, distances, key=lambda hit: (hit[1], hit[0]))
@@ -1291,7 +1304,13 @@ class Index:
 
     # -- storage internals -----------------------------------------------
 
+    def _is_snapshot(self):
+        app_id, = self.conn.execute("PRAGMA application_id").fetchone()
+        return app_id == _SNAPSHOT_ID and self._table_exists("scry_snapshot_v1")
+
     def _create_tables(self) -> None:
+        if self._is_snapshot():
+            raise ValueError("Open this read-only generation with Snapshot.open(directory)")
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
         )

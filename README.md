@@ -60,7 +60,7 @@ For lexical and hybrid search, `bm25_text_weight` sets the FTS5 weight of the
 indexed text column (default 0.9). FTS5 fixes its BM25 constants at
 `k1=1.2` and `b=0.75`.
 
-#Use `index.update_metadata({"d1": {"reviewed": True}})` for a payload-only
+Use `index.update_metadata({"d1": {"reviewed": True}})` for a payload-only
 edit. For custom fields, pass the same `id_field`, `text_field`, and
 `embedding_field` used to index the documents. After a large set of text
 edits, run `scrydb optimize --db index.db` or `index.optimize_fts()` to
@@ -79,7 +79,7 @@ hits = index.search("lung development", mode="hybrid", rerank="float",
                     query_embedding=query_vector)
 ```
 
-## Search modes, precision, and rerank
+### Search modes, precision, and rerank
 
 `search()`/`batch_search()` take three orthogonal knobs:
 
@@ -95,6 +95,41 @@ idx.search("some query", mode="semantic", precision="int8")                     
 idx.search("some query", mode="semantic", precision="binary", rerank="float")    # Binary >> Float/Cosine
 idx.search("some query", mode="hybrid", rerank=True)                             # Hybrid/RRF
 ```
+
+## Shared read-only snapshots
+
+Publish a generation once and open the same directory in each worker. The
+publisher takes a consistent SQLite backup. Workers can run the usual
+lexical, semantic, and hybrid searches on that generation as the writer
+continues to update the live index. SQLite maps the read-only database
+where supported. Indexed copies of the stored vectors serve exact reranking.
+
+```python
+from scrydb import Index, Snapshot
+
+with Index.open("index.db") as writer:
+    Snapshot.build(writer, "generation-001", ann=True)
+
+with Snapshot.open("generation-001") as reader:
+    exact = reader.search("", mode="semantic", precision="float", query_embedding=query_vector)
+    neighbors = reader.nearest(query_vector, top_k=10, search_depth=128)
+    batches = reader.nearest_batch(query_vectors, top_k=10, search_depth=128)
+```
+
+Install `scrydb[ann]` for `ann=True` and `nearest()`. The optional cosine
+HNSW graph stores a normalized float16 copy of each float32 document vector.
+Each worker maps the
+same graph file on its first approximate query. Increase `search_depth` for
+higher recall. Use one reader per worker, and build and serve the graph with
+the same USearch version. The graph selects the neighbors and sqlite-vec computes their
+returned cosine scores from the original float32 vectors. Use `search()`
+when you need exact float retrieval. Omit `ann=True` to publish an exact
+snapshot with the base installation.
+
+Choose a new directory for each generation. Keep its files together and
+read-only for their lifetime. Switch workers to a new generation before
+removing the old one. Budget disk space for the database copy, the vector
+lookup tables and the optional graph.
 
 ## Installing
 
