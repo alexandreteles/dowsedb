@@ -56,34 +56,17 @@ idx.batch_search(mode="semantic", precision="binary", rerank="float").write_trec
 idx.batch_search(mode="hybrid").write_trec("./path/to/hybrid/run")
 ```
 
+Pass `include_documents=False` to `batch_search()` when you only need IDs and
+scores for a TREC run.
+
+Use `idx.update_metadata({"d1": {"reviewed": True}})` to update document
+metadata. If you used custom field names for indexing, pass the same
+`id_field`, `text_field`, and `embedding_field`. After many edits to document
+text, run `scrydb optimize --db idx.db`.
+
 For lexical and hybrid search, `bm25_text_weight` sets the FTS5 weight of the
 indexed text column (default 0.9). FTS5 fixes its BM25 constants at
 `k1=1.2` and `b=0.75`.
-
-Use `index.update_metadata({"d1": {"reviewed": True}})` for a payload-only
-edit. For custom fields, pass the same `id_field`, `text_field`, and
-`embedding_field` used to index the documents. After a large set of text
-edits, run `scrydb optimize --db index.db` or `index.optimize_fts()` to
-merge the full-text index segments.
-
-The `batch-search` and `auto` commands skip document payloads when writing a
-TREC file. Pass `--no-scores-only` or set `SCRYDB_SCORES_ONLY=false` to read
-the payloads during export. Python's `index.batch_search()` returns the full
-document by default. Pass `include_documents=False` for IDs and ranking fields.
-
-On CPython, ScryDB installs msgspec and uses it to read JSONL and stored
-payloads. The standard decoder handles Python JSON extensions such as
-`NaN` and `Infinity`. To use the standard decoder for every read, pass
-`fast_json=False` to `Index.open()` or `Snapshot.open()`.
-
-An application that already has a query vector can supply it to interactive
-search. Use the same model, revision, and query prompt that produced the
-document retrieval space. A supplied vector serves both dense stages.
-
-```python
-hits = index.search("lung development", mode="hybrid", rerank="float",
-                    query_embedding=query_vector)
-```
 
 ### Search modes, precision, and rerank
 
@@ -102,40 +85,30 @@ idx.search("some query", mode="semantic", precision="binary", rerank="float")   
 idx.search("some query", mode="hybrid", rerank=True)                             # Hybrid/RRF
 ```
 
-## Shared read-only snapshots
+If you already have a query vector, pass it to
+`idx.search("lung development", mode="hybrid", query_embedding=vector)`.
+Use the query encoder that matches the document vectors.
 
-Publish a generation once and open the same directory in each worker. The
-publisher takes a consistent SQLite backup. Workers can run the usual
-lexical, semantic, and hybrid searches on that generation as the writer
-continues to update the live index. SQLite maps the read-only database
-where supported. Indexed copies of the stored vectors serve exact reranking.
+### Read-only snapshots
+
+Workers can search one snapshot while you update the live index. Build
+each snapshot in a new directory. Open the new directory in each worker
+when you want it to see the latest changes.
 
 ```python
 from scrydb import Index, Snapshot
 
-with Index.open("index.db") as writer:
-    Snapshot.build(writer, "generation-001", ann=True)
+with Index.open("idx.db") as index:
+    Snapshot.build(index, "snapshot-001")
 
-with Snapshot.open("generation-001") as reader:
-    exact = reader.search("", mode="semantic", precision="float", query_embedding=query_vector)
-    neighbors = reader.nearest(query_vector, top_k=10, search_depth=128)
-    batches = reader.nearest_batch(query_vectors, top_k=10, search_depth=128)
+with Snapshot.open("snapshot-001") as reader:
+    hits = reader.search("lung development")
 ```
 
-Install `scrydb[ann]` for `ann=True` and `nearest()`. The optional cosine
-HNSW graph stores a normalized float16 copy of each float32 document vector.
-Each worker maps the
-same graph file on its first approximate query. Increase `search_depth` for
-higher recall. Use one reader per worker, and build and serve the graph with
-the same USearch version. The graph selects the neighbors and sqlite-vec computes their
-returned cosine scores from the original float32 vectors. Use `search()`
-when you need exact float retrieval. Omit `ann=True` to publish an exact
-snapshot with the base installation.
-
-Choose a new directory for each generation. Keep its files together and
-read-only for their lifetime. Switch workers to a new generation before
-removing the old one. Budget disk space for the database copy, the vector
-lookup tables and the optional graph.
+For approximate search, install `scrydb[ann]`, index documents with float
+embeddings, and build the snapshot with `ann=True`. Use
+`reader.nearest(vector, top_k=10)` for one query or
+`reader.nearest_batch(vectors)` for a batch.
 
 ## Installing
 
