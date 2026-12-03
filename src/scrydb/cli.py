@@ -223,9 +223,9 @@ def _add_field_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_scores_only(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--scores-only", action="store_true",
-                        default=_env("SCRYDB_SCORES_ONLY", "false").lower() in ("1", "true", "yes"),
-                        help="Skip loading document payloads for TREC export (env: SCRYDB_SCORES_ONLY)")
+    parser.add_argument("--scores-only", action=argparse.BooleanOptionalAction,
+                        default=_env("SCRYDB_SCORES_ONLY", "true").lower() in ("1", "true", "yes"),
+                        help="Skip loading document payloads for TREC export (default enabled, env: SCRYDB_SCORES_ONLY)")
 
 
 def _add_search_args(parser: argparse.ArgumentParser) -> None:

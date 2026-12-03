@@ -66,9 +66,10 @@ edit. For custom fields, pass the same `id_field`, `text_field`, and
 edits, run `scrydb optimize --db index.db` or `index.optimize_fts()` to
 merge the full-text index segments.
 
-For TREC evaluation, use `index.batch_search(include_documents=False)` or
-`scrydb batch-search --scores-only` (environment variable `SCRYDB_SCORES_ONLY`).
-Hits retain their IDs and ranking fields. The default includes the full document.
+The `batch-search` and `auto` commands skip document payloads when writing a
+TREC file. Pass `--no-scores-only` or set `SCRYDB_SCORES_ONLY=false` to read
+the payloads during export. Python's `index.batch_search()` returns the full
+document by default. Pass `include_documents=False` for IDs and ranking fields.
 
 Install `scrydb[fast-json]` and pass `fast_json=True` to `Index.open()` or
 `Snapshot.open()` to decode stored payloads with msgspec. Values that need
