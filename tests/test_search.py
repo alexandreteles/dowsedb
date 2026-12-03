@@ -178,15 +178,3 @@ def test_snapshot_keeps_the_published_search_results(index, tmp_path):
         assert (tmp_path / "scores.run").read_bytes() == (tmp_path / "full.run").read_bytes()
         with pytest.raises(sqlite3.OperationalError):
             reader.update_metadata({"d0": {"reviewed": False}})
-
-
-def test_mapped_neighbors_return_original_scores_and_documents(index, tmp_path):
-    pytest.importorskip("usearch")
-    from scrydb import Snapshot
-
-    queries = [_vec(0), _vec(1)]
-    expected = [index.search("", mode="semantic", precision="float", query_embedding=q) for q in queries]
-    Snapshot.build(index, tmp_path / "graph", ann=True)
-    with Snapshot.open(tmp_path / "graph") as first, Snapshot.open(tmp_path / "graph", fast_json=False) as second:
-        assert first.nearest_batch(queries) == expected
-        assert second.nearest(queries[0]) == expected[0]

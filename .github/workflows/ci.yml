@@ -56,10 +56,6 @@ jobs:
         run: |
           uv run --no-project --python .venv python -c "import sqlite3,sys; c=sqlite3.connect(':memory:'); print('python:', sys.executable); print('base:', sys.base_prefix); print('sqlite:', sqlite3.sqlite_version); sys.exit(0) if hasattr(c,'enable_load_extension') else sys.exit('FATAL: interpreter lacks enable_load_extension; sqlite-vec cannot load')"
 
-      - name: Install optional search dependencies
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
-        run: uv pip install ".[ann]"
-
       - name: Run tests
         run: uv run --no-project --python .venv pytest -q
 

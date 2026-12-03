@@ -1330,7 +1330,7 @@ class Index:
 
     def _is_snapshot(self):
         app_id, = self.conn.execute("PRAGMA application_id").fetchone()
-        return app_id == _SNAPSHOT_ID and self._table_exists("scry_snapshot_v1")
+        return app_id == _SNAPSHOT_ID
 
     def _create_tables(self) -> None:
         if self._is_snapshot():
