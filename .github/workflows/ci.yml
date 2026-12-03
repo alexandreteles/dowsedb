@@ -58,7 +58,7 @@ jobs:
 
       - name: Install optional search dependencies
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
-        run: uv pip install ".[ann]"
+        run: uv pip install ".[ann,fast-search]"
 
       - name: Run tests
         run: uv run --no-project --python .venv pytest -q

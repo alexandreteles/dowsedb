@@ -89,6 +89,10 @@ If you already have a query vector, pass it to
 `idx.search("lung development", mode="hybrid", query_embedding=vector)`.
 Use the query encoder that matches the document vectors.
 
+Existing indexes open directly. To convert a writable index, call
+`index.migrate("new.db")` and open the new file. For repeated exact searches
+in a long-running process, install `scrydb[fast-search]`.
+
 ### Read-only snapshots
 
 Workers can search one snapshot while you update the live index. Build

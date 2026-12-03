@@ -190,3 +190,24 @@ def test_mapped_neighbors_return_original_scores_and_documents(index, tmp_path):
     with Snapshot.open(tmp_path / "graph") as first, Snapshot.open(tmp_path / "graph", fast_json=False) as second:
         assert first.nearest_batch(queries) == expected
         assert second.nearest(queries[0]) == expected[0]
+
+
+def test_conversion_preserves_search_and_later_updates(tmp_path):
+    import sqlite_vec
+
+    target = tmp_path / "new.db"
+    first, second = _vec(0), _vec(1)
+    with Index.open(tmp_path / "old.db", vec_ext_path=sqlite_vec.loadable_path()) as old:
+        old.index_documents([{"id": "a", "text": "alpha", "emb": first},
+                             {"id": "b", "text": "beta", "emb": second}])
+        old.index_queries([{"id": "q", "emb": first}, {"id": "r", "emb": second}])
+        options = dict(mode="semantic", precision="float", top_k=1)
+        expected = old.batch_search(**options)
+        old.migrate(target)
+
+        with Index.open(target) as reader, Index.open(target) as writer:
+            assert reader.batch_search(**options) == expected
+            writer.index_documents([{"id": "a", "text": "revised", "emb": second},
+                                    {"id": "c", "text": "gamma", "emb": first}])
+            assert reader.batch_search(**options)["q"][0].id == "c"
+        assert old.batch_search(**options) == expected
