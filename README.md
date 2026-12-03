@@ -6,7 +6,7 @@
 ``scrydb``'s purpose is making lexical, dense, and hybrid search possible with [SQLite](https://sqlite.org/). Hardware requirements are kept low and everything is self-contained in a single file, i.e., the raw documents, their embeddings, and the lexical index are stored in a single SQLite file.
 
 - Lexical search is made possible by the [FTS5 extension for SQLite](https://sqlite.org/fts5.html).
-- Semantic search over the entire index is made possible by [`sqlite-vec`](https://github.com/asg017/sqlite-vec), a small, dependency-free vector search extension for SQLite. Every embedding can be searched at three precisions: **binary** (1 bit/dim, Hamming distance), **int8** (1 byte/dim, cosine), and **float** (full precision, cosine) — trading index size and speed against ranking quality, and combinable as a two-stage rerank (e.g. binary-first >> float-precision rerank).
+- Semantic search can use binary Hamming distance, int8 cosine similarity, or float cosine similarity. Use `rerank="float"` to score the first-stage candidates with their full vectors.
 - Hybrid search relies on [Reciprocal Rank Fusion](https://dl.acm.org/doi/10.1145/1571941.1572114) to fuse lexical and semantic search results.
 
 The library is compatible with [Sentence Transformers](https://www.sbert.net/index.html). However, it is also possible to store precomputed embeddings for both queries and documents.
@@ -89,9 +89,19 @@ If you already have a query vector, pass it to
 `idx.search("lung development", mode="hybrid", query_embedding=vector)`.
 Use the query encoder that matches the document vectors.
 
-Existing indexes open directly. To convert a writable index, call
-`index.migrate("new.db")` and open the new file. For repeated exact searches
-in a long-running process, install `scrydb[fast-search]`.
+If an old vector index or snapshot requires migration, convert it once.
+
+```python
+from scrydb import Index
+
+new_path = Index.migrate("old.db", "new.db")
+with Index.open(new_path) as index:
+    hits = index.search("lung development")
+```
+
+The source stays usable with the old release. You can omit the destination to
+write `old.migrated.db`. To convert a snapshot, pass its directory as the source
+and publish a new snapshot from the converted index.
 
 ### Read-only snapshots
 
@@ -123,13 +133,7 @@ uv venv && uv pip install scrydb
 uv add scrydb
 ```
 
-No C compiler or SQLite development headers required: vector search is
-powered by [`sqlite-vec`](https://github.com/asg017/sqlite-vec), a pure
-pip dependency that ships prebuilt binaries, so `pip install scrydb` is a
-plain, fast, wheel-only install.
-
-`Index.open()` loads the `sqlite-vec` extension automatically. This
-requires a Python build whose `sqlite3` module supports
+Dense search requires a Python build whose `sqlite3` module supports
 `enable_load_extension()` — true for Homebrew, pyenv, and
 [uv](https://docs.astral.sh/uv/)-managed builds on macOS, virtually all
 Linux distro packages, and the official Windows builds, but **not** for
@@ -162,7 +166,7 @@ uvx scrydb batch-search --db idx.db --mode hybrid --output run.trec
 ```
 
 Since scrydb has no compiled artifacts of its own, `uvx` just downloads the
-wheel and its dependencies (including `sqlite-vec`'s prebuilt binary) into
+wheel and its dependencies into
 its cache — no build step at all.
 
 ## Docker
@@ -229,13 +233,8 @@ Pass `--no-store-full` to `index` or `auto` to omit the float copy for
 documents and stored queries. Add `--store-int8` to keep an int8 copy as
 well. A float rerank requires stored float document vectors.
 
-## How extension discovery works at runtime
-
-`Index.open()`/`Index()` default to `vec_ext_path="auto"`, which loads
-`sqlite_vec.loadable_path()` — the copy of the extension bundled inside
-the installed `sqlite-vec` pip package, prebuilt for the current
-platform. Pass an explicit path to load a different build (e.g. a newer
-`vec0` release), or `None` to skip loading it entirely.
+To use a specific sqlite-vector build, pass its library path to
+`Index.open("idx.db", vec_ext_path=path)`. The default uses the installed library.
 
 ## Development / editable installs
 

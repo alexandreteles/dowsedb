@@ -37,9 +37,9 @@ strategies, e.g.:
     Binary >> Float/Cosine            mode="semantic", precision="binary", rerank="float"
     Hybrid/RRF                        mode="hybrid"
 
-Vector indexes use SQLite, sqlite-vector and sqlite-vec.
+Vector indexes use sqlite-vector.
 
-Requires: numpy, tqdm, sqlite-vec, sqliteai-vector, msgspec (on CPython), pandas (for ``to_dataframe``),
+Requires: numpy, numba, tqdm, sqliteai-vector, msgspec (on CPython), pandas (for ``to_dataframe``),
 sentence-transformers (only exercised when a model is attached or
 precomputed embeddings are indexed/searched).
 """
@@ -48,23 +48,20 @@ from __future__ import annotations
 
 import heapq
 import json
-import os
 import re
 import sqlite3
 import warnings
 from collections.abc import Iterable, Mapping
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from functools import wraps
 from itertools import islice, repeat
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, Iterator
 
 import numpy as np
-import sqlite_vec
 from tqdm import tqdm
 
-from . import _storage
+from . import _migration, _storage
 from ._matrix import workspace
 
 
@@ -79,37 +76,6 @@ _PRECISIONS = ("binary", "int8", "float")
 # kept working as aliases: "hamming" was always binary/ubinary search,
 # "cosine" was always full-precision.
 _PRECISION_ALIASES = {"hamming": "binary", "cosine": "float"}
-
-# SQL expressions (one ``?`` placeholder each) that turn a *raw float32
-# vector* blob into the form stored in each precision's vec0 column.
-# Binary quantization is a per-dimension sign bit (scale-invariant); int8
-# quantization maps a [-1, 1] range onto the 256 int8 buckets, so the
-# vector is L2-normalized first via ``vec_normalize()`` -- otherwise
-# embeddings with any dimension outside [-1, 1] would saturate.
-_QUANTIZE_EXPR = {
-    "binary": "vec_quantize_binary(vec_f32(?))",
-    "int8": "vec_quantize_int8(vec_normalize(vec_f32(?)), 'unit')",
-    "float": "vec_f32(?)",
-}
-
-# SQL expressions (one ``?`` placeholder each) that tag an *already
-# quantized* blob (e.g. one fetched back out of a vec0 column) with the
-# right element type for use as a MATCH operand -- a raw BLOB parameter is
-# ambiguous to sqlite-vec without this.
-_CAST_EXPR = {
-    "binary": "vec_bit(?)",
-    "int8": "vec_int8(?)",
-    "float": "vec_f32(?)",
-}
-
-# ``vec0`` column definitions per precision, parameterized by dimension.
-# int8/float use cosine distance so results are reported as a similarity
-# (1 - distance); bit columns are always compared by Hamming distance.
-_COLUMN_DEF = {
-    "binary": lambda dim: f"embedding bit[{dim}]",
-    "int8": lambda dim: f"embedding int8[{dim}] distance_metric=cosine",
-    "float": lambda dim: f"embedding float[{dim}] distance_metric=cosine",
-}
 
 # The result field each precision's base/rerank ranking is reported under.
 _SCORE_FIELD = {
@@ -138,7 +104,7 @@ def _savepoint(conn):
 def _read_transaction(method):
     @wraps(method)
     def read(self, *args, **kwargs):
-        if not self._native or self.conn.in_transaction:
+        if self._vec_ext_path is None or self.conn.in_transaction:
             return method(self, *args, **kwargs)
         changes = self.conn.total_changes
         with _savepoint(self.conn):
@@ -551,9 +517,6 @@ def _index_records(rows, id_field, text_field, embedding_field, is_query):
 # Index
 # ===========================================================================
 
-_SNAPSHOT_ID = 0x53435253  # SQLite application_id for a published ScryDB snapshot (SCRS).
-
-
 class Index:
     """A document + query store supporting lexical (FTS5/BM25) and, once a
     model is attached, dense/hybrid search.
@@ -584,83 +547,25 @@ class Index:
     def _configure(self, vec_ext_path):
         self._model: "SentenceEmbedding | None" = None
         self._vec_ext_path = vec_ext_path
-        self._native = False
         self._committed_read = False
         self._live_floats = _storage.LiveFloats()
+        _migration.check(self.conn, self.db_path)
         if vec_ext_path is not None:
-            self._load_vec_extension(vec_ext_path)
-            if self._table_exists("scry_vectors") or (vec_ext_path == "auto" and not self._table_exists("documents")):
-                self._enable_vectors()
-
-    def _enable_vectors(self):
-        _storage.enable(self.conn)
-        self._native = True
+            _storage.enable(self.conn, vec_ext_path)
 
     @classmethod
     def open(cls, db_path: "str | Path" = "idx.db", vec_ext_path: "str | None" = "auto", *, fast_json=True) -> "Index":
-        """Open (creating if needed) an index at *db_path*. Mirrors
-        ``sqlite3.connect``/``pathlib.Path.open``: the one obvious entry
-        point.
+        """Open or create an index. Use fast_json=False for the standard JSON decoder.
 
-        Set *fast_json* to False to use the standard JSON decoder for this reader.
-
-        *vec_ext_path* controls the ``sqlite-vec`` extension used for
-        binary/int8/float vector search:
-
-        - ``"auto"`` (default) -- load the copy of the extension bundled
-          inside the installed ``sqlite-vec`` pip package
-          (``sqlite_vec.loadable_path()``), prebuilt for the current
-          platform. No compiler needed.
-        - an explicit path -- load that build of the extension instead
-          (e.g. a custom/newer ``vec0`` build).
-        - ``None`` -- skip loading it; semantic/hybrid search and rerank
-          are unavailable, but lexical (BM25) search still works.
+        vec_ext_path accepts a sqlite-vector library path, "auto" for the installed
+        library, or None for lexical search. Convert older files with Index.migrate().
         """
         index = cls(db_path=db_path, vec_ext_path=vec_ext_path)
         if not fast_json:
             index._decode_payload = json.loads
         return index
 
-    def migrate(self, destination):
-        """Write an independent, writable copy in the current vector format."""
-        if self.conn.in_transaction or self._is_snapshot():
-            raise ValueError("Migrate a committed live index")
-        target = Path(destination).absolute()
-        if target.exists():
-            raise FileExistsError(target)
-        with TemporaryDirectory(dir=target.parent) as tmp:
-            copy = Path(tmp) / "index.sqlite"
-            with self._backup(copy, self._vec_ext_path or "auto") as result:
-                result._upgrade_vectors()
-            os.link(copy, target)
-
-    @contextmanager
-    def _backup(self, path, extension):
-        with closing(sqlite3.connect(path)) as db:
-            self.conn.backup(db)
-        with Index.open(path, vec_ext_path=extension) as copy:
-            copy.conn.execute("PRAGMA journal_mode=DELETE")
-            yield copy
-
-    def _upgrade_vectors(self):
-        if not self._native:
-            self._enable_vectors()
-        with _savepoint(self.conn):
-            for collection in ("documents", "queries"):
-                for precision in ("binary", "int8", "float"):
-                    table = f"vec_{collection}_{precision}"
-                    self._convert_vector_table(table, precision)
-
-    def _convert_vector_table(self, table, precision):
-        if table == "vec_documents_binary" or not self._table_exists(table):
-            return
-        if self._dimension(table) is not None:
-            return
-        sql, = self.conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()
-        dim = int(re.search(r"\[(\d+)\]", sql)[1])
-        if precision != "binary" and self._undefined_cosine(table, precision):
-            return
-        _storage.copy_table(self.conn, table, lambda: _storage.create(self.conn, table, precision, dim))
+    migrate = staticmethod(_migration.migrate)
 
     def __enter__(self) -> "Index":
         return self
@@ -759,7 +664,7 @@ class Index:
         that row. Binary-quantized embeddings are always stored whenever a
         vector is available; *store_full_embeddings*/*store_int8_embeddings*
         additionally store full-precision/int8-quantized copies (all
-        quantization happens inside SQLite via ``sqlite-vec``). An upsert
+        binary and int8 copies are derived from the float vector). An upsert
         replaces the entire record. Old vector precisions omitted from the
         replacement are removed. Each batch commits atomically.
         """
@@ -1080,12 +985,9 @@ class Index:
             for blob in blobs:
                 self._check_scan(blob, "float", dim, k)
             queries = np.frombuffer(b"".join(blobs), np.float32).reshape(len(blobs), dim)
-            if k and self._regular_queries(queries):
-                keys = self._float_keys(queries, dim, k)
-                rankings = (self._float_rank(ids, blob, k) for ids, blob in zip(keys, blobs))
-            else:
-                rankings = (self._vec_search("float", v, k) for _, _, v in batch)
-            for (qid, _, _), ranked in zip(batch, rankings):
+            keys = self._float_keys(queries, dim, k) if k else repeat(())
+            for (qid, _, _), ids, blob in zip(batch, keys, blobs):
+                ranked = self._float_rank(ids, blob, k)
                 run[qid] = self._materialize(ranked, k, include_documents=documents)
         return run
 
@@ -1257,7 +1159,7 @@ class Index:
         """Second-stage rerank of an ordered (doc_id, extra) list — the
         shared machinery behind BM25 >> Binary, BM25 >> Int8, BM25 >>
         Float/Cosine, and e.g. Binary >> Float/Cosine. *rerank_with*
-        selects the vec0 precision used. The caller supplies the first-stage
+        selects the vector precision. The caller supplies the first-stage
         candidate pool and *limit* caps the final ranking."""
         if not base_ranked:
             return []
@@ -1312,7 +1214,7 @@ class Index:
         return [SearchResult(id=doc_id, document=self._decode_payload(payloads[doc_id]), **extra)
                 for doc_id, extra in found]
 
-    # -- sqlite-vec search internals ----------------------------------------
+    # -- vector search internals ----------------------------------------
 
     def _stored_query_vectors(self, query_id, precisions):
         if query_id is None:
@@ -1369,32 +1271,31 @@ class Index:
     ):
         """Return the best matches at the requested precision, with their scores."""
         table = f"vec_documents_{precision}"
-        if not self._table_exists(table):
+        if self._vec_ext_path is None:
+            raise RuntimeError("Open the index with sqlite-vector to use dense search")
+        dim = self._dimension(table)
+        if dim is None:
             if self.conn.execute("SELECT 1 FROM documents LIMIT 1").fetchone() is None:
                 return []
-            raise RuntimeError(
-                f"The documents collection has no {precision} vector index. "
-                "Index embeddings at the requested precision or choose an available precision."
-            )
+            raise RuntimeError(f"The documents collection has no {precision} vector index")
 
         source = precision if precision in vectors else "float"
         value = vectors[source]
-        expr = _CAST_EXPR[precision] if source == precision else _QUANTIZE_EXPR[precision]
-        if candidate_ids is not None:
-            rows = self._score_candidates(table, precision, expr, value, candidate_ids, limit)
-        elif (dim := self._dimension(table)) is not None:
-            return self._native_search(precision, dim, value, expr, source, limit)
+        if source != precision:
+            value = _storage.encode(np.frombuffer(value, np.float32), precision)
+        self._check_scan(value, precision, dim, limit)
+        if not limit:
+            return []
+        if candidate_ids is not None or not self._committed_read:
+            rows = self._candidate_distances(table, precision, value, candidate_ids, limit)
+        elif precision == "float":
+            keys, = self._float_keys(np.frombuffer(value, np.float32).reshape(1, dim), dim, limit)
+            return self._float_rank(keys, value, limit)
         else:
-            rows = self.conn.execute(
-                f"SELECT d.id, v.distance FROM {table} AS v CROSS JOIN documents AS d "
-                f"WHERE v.embedding MATCH {expr} AND k = ? AND d.rowid = v.rowid ORDER BY v.distance",
-                (value, limit),
-            )
+            rows = self._scan(table, precision, dim, value, limit)
         return _ranked_distances(precision, rows)
 
     def _dimension(self, table):
-        if not self._native:
-            return None
         row = self.conn.execute("SELECT dim FROM scry_vectors WHERE name=?", (table,)).fetchone()
         return row[0] if row else None
 
@@ -1405,72 +1306,50 @@ class Index:
         if not 0 <= k <= 4096:
             raise sqlite3.OperationalError("k must be between 0 and 4096")
 
-    @staticmethod
-    def _regular_queries(queries):
-        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-            squared = np.einsum("ij,ij->i", queries, queries)
-        return np.all(np.isfinite(squared) & (squared > 0))
-
     def _float_keys(self, queries, dim, k):
         return self._live_floats.candidates(self.conn, dim, queries, k)
 
     def _float_rank(self, keys, blob, k):
-        rows = self._score_candidates("vec_documents_float", "float", _CAST_EXPR["float"], blob, keys, k,
-                                      key="d.rowid")
+        rows = self._candidate_distances("vec_documents_float", "float", blob, keys, k, key="d.rowid")
         return _ranked_distances("float", rows)
 
-    def _native_search(self, precision, dim, value, expr, source, limit):
-        self._check_scan(value, source, dim, limit)
-        if not limit:
-            return []
-        table = f"vec_documents_{precision}"
-        if precision == "float" and self._committed_read:
-            q = np.frombuffer(value, np.float32).reshape(1, dim)
-            if self._regular_queries(q):
-                keys, = self._float_keys(q, dim, limit)
-                return self._float_rank(keys, value, limit)
-        rows = self._scan_rows(table, precision, dim, value, expr, limit)
-        return _ranked_distances(precision, rows)
+    _binary_scan = "vector_full_scan"
 
-    def _scan_rows(self, table, precision, dim, value, expr, limit):
-        # An uncommitted table can disappear on rollback. Register native scans only for committed layouts.
-        can_scan = self._committed_read and precision != "float"
-        if can_scan and precision == "int8":
-            can_scan, = self.conn.execute(f"SELECT vec_distance_cosine({expr},{expr}) IS NOT NULL",
-                                          (value, value)).fetchone()
-        if can_scan:
-            return self._vector_scan(table, precision, dim, value, expr, limit)
-        source, embedding = self._candidate_source(table, precision)
-        dist = "vec_distance_hamming" if precision == "binary" else "vec_distance_cosine"
-        return self.conn.execute(f"SELECT d.id,{dist}({embedding},{expr}) AS distance FROM {source} "
-                                 "ORDER BY distance, d.id LIMIT ?", (value, limit))
+    def _scan(self, table, precision, dim, blob, limit):
+        _storage.init(self.conn, table, precision, dim)
+        scan = self._binary_scan if precision == "binary" else "vector_full_scan"
+        return self.conn.execute(
+            f"SELECT d.id, v.distance FROM {scan}(?, 'embedding', ?, ?) AS v "
+            "CROSS JOIN documents AS d ON d.rowid=v.rowid ORDER BY v.distance", (table, blob, limit))
 
-    def _vector_scan(self, table, precision, dim, value, expr, limit):
-        keys = _storage.scan(self.conn, table, precision, dim, value, expr, limit)
-        return self._score_candidates(table, precision, expr, value, keys, limit, key="d.rowid")
+    def _candidate_distances(self, table, precision, blob, ids, limit, key="d.id"):
+        query = np.frombuffer(blob, _NUMPY_DTYPE[precision])
+        select = f"SELECT d.id, v.embedding FROM documents d CROSS JOIN {table} v ON v.rowid=d.rowid"
+        width = max(1, workspace(self.conn) // (2 * len(blob)))
+        if ids is None:
+            rows = self._distances(self.conn.execute(select), precision, query, width)
+        else:
+            def selected():
+                for start in range(0, len(ids), 900):
+                    group = ids[start:start + 900]
+                    marks = ",".join("?" for _ in group)
+                    cursor = self.conn.execute(f"{select} WHERE {key} IN ({marks})", group)
+                    yield from self._distances(cursor, precision, query, width)
+            rows = selected()
+        return heapq.nsmallest(limit, rows, key=lambda hit: (hit[1], hit[0]))
 
-    def _candidate_source(self, table, precision):
-        # CROSS JOIN puts the document IDs first, giving vec0 a rowid point lookup.
-        return (f"documents AS d CROSS JOIN {table} AS v ON v.rowid = d.rowid",
-                _CAST_EXPR[precision].replace("?", "v.embedding"))
+    @staticmethod
+    def _distances(cursor, precision, query, width):
+        from ._numba import cosine_distances
 
-    def _score_candidates(self, table, precision, expr, value, candidate_ids, limit, key="d.id"):
-        """Point-read shortlisted embeddings. Filtered vec0 KNN reads the full vector chunks."""
-        if limit <= 0 or not candidate_ids:
-            return []
-        distance_fn = "vec_distance_hamming" if precision == "binary" else "vec_distance_cosine"
-        source, embedding = self._candidate_source(table, precision)
-        distances = []
-        # Leave room for the query vector on SQLite builds with a 999-variable limit.
-        for offset in range(0, len(candidate_ids), 900):
-            batch = candidate_ids[offset:offset + 900]
-            placeholders = ",".join(["?"] * len(batch))
-            distances.extend(self.conn.execute(
-                f"SELECT d.id, {distance_fn}({embedding}, {expr}) FROM {source} "
-                f"WHERE {key} IN ({placeholders})",
-                [value, *batch],
-            ))
-        return heapq.nsmallest(limit, distances, key=lambda hit: (hit[1], hit[0]))
+        while batch := cursor.fetchmany(width):
+            ids, blobs = zip(*batch)
+            values = np.frombuffer(b"".join(blobs), query.dtype).reshape(len(batch), -1)
+            if precision == "binary":
+                distances = np.unpackbits(values ^ query, axis=1).sum(axis=1)
+            else:
+                distances = cosine_distances(values, query)
+            yield from zip(ids, distances.tolist())
 
     def _rowids_for_ids(self, collection: str, ids: "list[str]") -> "dict[str, int]":
         ids = [str(i) for i in ids]
@@ -1487,7 +1366,7 @@ class Index:
 
     def _is_snapshot(self):
         app_id, = self.conn.execute("PRAGMA application_id").fetchone()
-        return app_id == _SNAPSHOT_ID
+        return app_id == _migration.SNAPSHOT_ID
 
     def _create_tables(self) -> None:
         if self._is_snapshot():
@@ -1504,76 +1383,22 @@ class Index:
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS queries (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
         )
+        _storage.metadata(self.conn)
+        _migration.mark(self.conn)
         self.conn.commit()
 
-    def _ensure_vec_table(self, table: str, precision: str, dim: int) -> None:
-        """Lazily create the vector table for *table* (e.g.
-        ``vec_documents_binary``) the first time a vector of that
-        precision is indexed — the dimension isn't known until then. A
-        no-op if the table already exists (its dimension was fixed by
-        whichever call created it first)."""
-        if self._table_exists(table):
-            return
-        if self._native and table != "vec_documents_binary":
-            if not 1 <= dim <= 8192:
-                raise sqlite3.OperationalError(f"Invalid vector dimension {dim}")
+    def _ensure_vec_table(self, table, precision, dim):
+        stored = self._dimension(table)
+        if stored is None:
             _storage.create(self.conn, table, precision, dim)
-            return
-        coldef = _COLUMN_DEF[precision](dim)
-        self.conn.execute(f"CREATE VIRTUAL TABLE {table} USING vec0({coldef})")
-
-    def _undefined_cosine(self, table, precision, where="", params=()):
-        value = _CAST_EXPR[precision].replace("?", "embedding")
-        return self.conn.execute(f"SELECT 1 FROM {table} WHERE {where} "
-                                 f"vec_distance_cosine({value},{value}) IS NULL LIMIT 1", params).fetchone()
-
-    def _preserve_undefined(self, table, precision, marks, rowids):
-        if table not in ("vec_documents_float", "vec_documents_int8") or self._dimension(table) is None:
-            return
-        if not self._undefined_cosine(table, precision, f"rowid IN ({marks}) AND", rowids):
-            return
-        # vec0 defines legacy ordering for undefined cosine distances.
-        dim = self._dimension(table)
-        self.conn.execute("DELETE FROM scry_vectors WHERE name=?", (table,))
-        if table == "vec_documents_float":
-            self.conn.execute("DROP TABLE scry_float_changes")
-            self._live_floats.clear()
-        col = _COLUMN_DEF[precision](dim)
-        _storage.copy_table(self.conn, table, lambda: self.conn.execute(f"CREATE VIRTUAL TABLE {table} USING vec0({col})"))
-
-    def _load_vec_extension(self, ext_path: str) -> None:
-        if ext_path == "auto":
-            ext_path = sqlite_vec.loadable_path()
-
-        try:
-            self.conn.enable_load_extension(True)
-        except AttributeError as exc:
-            raise RuntimeError(
-                "This Python build's sqlite3 module does not support loading extensions "
-                "(enable_load_extension is missing). This usually means a macOS Python "
-                "linked against Apple's SQLite, which disables extension loading -- the "
-                "system Python and the CPython installed by actions/setup-python both are. "
-                "Install Python via Homebrew (`brew install python`), uv (`uv python install "
-                "<version>`), or pyenv with "
-                "`PYTHON_CONFIGURE_OPTS='--enable-loadable-sqlite-extensions' pyenv install "
-                "<version>`, which link against a SQLite that allows it."
-            ) from exc
-        try:
-            self.conn.load_extension(ext_path)
-        except sqlite3.OperationalError as exc:
-            raise RuntimeError(
-                f"Failed to load the sqlite-vec extension from {ext_path!r}. Make sure the "
-                "'sqlite-vec' package is installed for your platform (`pip install "
-                "sqlite-vec`), or pass an explicit vec_ext_path=... to Index.open()."
-            ) from exc
-        finally:
-            self.conn.enable_load_extension(False)
+        elif dim != stored:
+            raise sqlite3.OperationalError(f"Dimension mismatch: expected {stored}, received {dim}")
 
     def _flush_payloads(self, table: str, payload_batch: list, text_batch: "list | None") -> "dict[str, int]":
         """Upsert *payload_batch* (``(id, payload_json)`` pairs) into
         *table* — an ``id`` that already exists keeps its ``rowid``
         (SQLite UPDATE-in-place semantics), which is what lets a
-        re-indexed document/query's ``vec0`` rows stay in sync instead of
+        re-indexed document/query's vector rows stay in sync instead of
         going stale under a new rowid. Returns the resulting ``{id:
         rowid}`` map for the whole batch, used to key the embedding
         inserts. *text_batch*, if given, is (re)written into
@@ -1594,30 +1419,24 @@ class Index:
     def _flush_vec_embeddings(
         self, table: str, id_rowids: "dict[str, int]", emb_batch: list, precisions: "list[str]"
     ) -> None:
-        """Write *emb_batch* (``(id, float32 ndarray)`` pairs) into the
-        ``vec0`` table for each of *precisions*, creating it on first use.
-        Existing rows for the same rowid are cleared first (``vec0`` has
-        no ``INSERT OR REPLACE``), mirroring :meth:`_flush_payloads`'s FTS5
-        handling."""
-        rows = []
-        for item_id, vector in emb_batch:
-            if vector.ndim != 1:
-                raise ValueError(f"Expected a one-dimensional embedding for {item_id!r}")
-            rows.append((id_rowids[item_id], vector.tobytes()))
+        """Replace all stored precisions for the affected payload row IDs."""
         rowids = list(id_rowids.values())
-        placeholders = ",".join("?" for _ in rowids)
+        marks = ",".join("?" for _ in rowids)
         for precision in _PRECISIONS:
-            vec_table = f"vec_{table}_{precision}"
-            insert_rows = bool(rows) and precision in precisions
-            if insert_rows:
-                self._ensure_vec_table(vec_table, precision, len(emb_batch[0][1]))
-            elif not self._table_exists(vec_table):
-                continue
-            self.conn.execute(f"DELETE FROM {vec_table} WHERE rowid IN ({placeholders})", rowids)
-            if insert_rows:
-                expr = _QUANTIZE_EXPR[precision]
-                self.conn.executemany(f"INSERT INTO {vec_table} (rowid, embedding) VALUES (?, {expr})", rows)
-                self._preserve_undefined(vec_table, precision, placeholders, rowids)
+            target = f"vec_{table}_{precision}"
+            if self._table_exists(target):
+                self.conn.execute(f"DELETE FROM {target} WHERE rowid IN ({marks})", rowids)
+        if not emb_batch:
+            return
+        if self._vec_ext_path is None:
+            raise RuntimeError("Open the index with sqlite-vector to store embeddings")
+        dim = _storage.batch_dimension(emb_batch)
+        for precision in precisions:
+            target = f"vec_{table}_{precision}"
+            width = 8 * _storage.byte_size(precision, dim) if precision == "binary" else dim
+            self._ensure_vec_table(target, precision, width)
+            rows = ((id_rowids[i], _storage.encode(v, precision)) for i, v in emb_batch)
+            self.conn.executemany(f"INSERT INTO {target}(rowid,embedding) VALUES (?,?)", rows)
 
     def close(self) -> None:
         self.conn.close()

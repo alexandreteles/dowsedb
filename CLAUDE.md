@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-`scrydb` is a Python library + CLI for lexical (FTS5/BM25), semantic (sqlite-vec), and hybrid (RRF) search where the raw documents, their embeddings, and the lexical index all live in **one SQLite file**. It targets Information Retrieval benchmarking (TREC run files) as much as interactive use.
+`scrydb` is a Python library + CLI for lexical (FTS5/BM25), semantic (sqlite-vector), and hybrid (RRF) search where the raw documents, their embeddings, and the lexical index all live in **one SQLite file**. It targets Information Retrieval benchmarking (TREC run files) as much as interactive use.
 
 ## Commands
 
@@ -29,15 +29,7 @@ Three files carry everything: `src/scrydb/core.py` (~1300 lines, all the logic),
 
 ### The precision abstraction
 
-The central design idea: an embedding is stored and searched at three precisions — `binary` (1 bit/dim, Hamming), `int8` (1 byte/dim, cosine), `float` (full, cosine) — each in its own `vec0` virtual table. Adding or changing a precision means touching the parallel module-level dicts at the top of `core.py`, all keyed by precision string:
-
-- `_QUANTIZE_EXPR` — SQL to turn a raw float32 blob into stored form (int8 L2-normalizes first, so unnormalized dims don't saturate)
-- `_CAST_EXPR` — SQL to tag an *already quantized* blob as a MATCH operand
-- `_COLUMN_DEF` — the `vec0` column definition per dimension
-- `_SCORE_FIELD` — which result field the score is reported under (`hamming_distance` / `int8_similarity` / `cosine_similarity`)
-- `_NUMPY_DTYPE` — decoding stored blobs back to arrays
-
-Keep them in sync; each is consumed by a different layer. All quantization happens **inside SQLite** via sqlite-vec, never in numpy.
+Each stored precision has a score field: `hamming_distance`, `int8_similarity`, or `cosine_similarity`.
 
 `precision=`/`rerank=` both normalize through `_normalize_precision`, which accepts the v0.1.x aliases `"hamming"`→`binary` and `"cosine"`→`float`; `rerank=True` is a back-compat synonym for `"float"`. Tests pin these aliases — don't drop them.
 
@@ -47,7 +39,7 @@ Keep them in sync; each is consumed by a different layer. All quantization happe
 - `documents_fts` — FTS5 virtual table, `tokenize='porter'`
 - `vec_{documents,queries}_{binary,int8,float}` — created **lazily** by `_ensure_vec_table` on first vector of that precision, because the dimension isn't known until then. A table's dim is fixed by whichever call created it.
 
-The `vec0` tables key on the payload table's **rowid**, joined back to `id`. This is why `_flush_payloads` uses `ON CONFLICT(id) DO UPDATE` rather than `INSERT OR REPLACE`: an upsert preserves the rowid, so re-indexing a document keeps its vectors in sync instead of orphaning them under a new rowid. Neither FTS5 nor `vec0` support `INSERT OR REPLACE`, so both flush paths DELETE-then-INSERT.
+Vector rows use the payload rowid. Keep that rowid stable when updating a document or query.
 
 ### Query pipeline
 
@@ -62,7 +54,7 @@ Invariants worth preserving:
 
 ### Extension loading
 
-`Index.open(..., vec_ext_path="auto")` loads `sqlite_vec.loadable_path()` from the pip package. `None` skips it — lexical search must keep working in that mode (`tests/test_vec_extension.py` enforces this). macOS system Python lacks `enable_load_extension`; `_load_vec_extension` catches that and raises a `RuntimeError` explaining the Homebrew/pyenv fix.
+`Index.open(..., vec_ext_path=None)` allows lexical search with extension loading disabled.
 
 ### Model plug-in point
 

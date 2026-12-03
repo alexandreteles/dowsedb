@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [
     { name = "Timo Breuer", email = "timobreuer@acm.org" },
 ]
-keywords = ["sqlite", "fts5", "sqlite-vec", "information-retrieval", "search", "embeddings", "vector-search"]
+keywords = ["sqlite", "fts5", "sqlite-vector", "information-retrieval", "search", "embeddings", "vector-search"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: POSIX :: Linux",
@@ -26,12 +26,11 @@ dependencies = [
     "msgspec>=0.18.6; implementation_name == 'cpython'",
     "numpy>=1.22",
     "tqdm>=4.60",
-    "sqlite-vec>=0.1.0",
+    "numba>=0.60",
     "sqliteai-vector>=1.2.0,<2",
 ]
 
 [project.optional-dependencies]
-fast-search = ["numba>=0.60"]
 fast-json = []  # Kept for callers that already request this extra.
 dense = ["sentence-transformers>=3.0"]
 eval = ["pandas>=1.5"]

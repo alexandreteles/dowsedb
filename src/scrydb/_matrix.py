@@ -1,7 +1,6 @@
 """Exhaustive cosine search over immutable unit vectors."""
 from __future__ import annotations
 
-from functools import lru_cache
 from tempfile import TemporaryFile
 
 import numpy as np
@@ -16,25 +15,9 @@ def workspace(conn):
 
 def unit_rows(rows):
     lengths = np.linalg.norm(rows.astype(np.float64), axis=1, keepdims=True)
-    return (rows / lengths).astype(np.float32)
-
-
-def _select(scores, k):
-    # At the cutoff, prefer the first row in the matrix (ascending SQLite rowid).
-    cutoff = np.partition(scores, len(scores) - k)[-k]
-    better = np.flatnonzero(scores > cutoff)
-    tied = np.flatnonzero(scores == cutoff)[:k - len(better)]
-    positions = np.concatenate((better, tied))
-    return positions[np.lexsort((positions, -scores[positions]))]
-
-
-@lru_cache(maxsize=1)
-def _kernels():
-    try:
-        from ._numba import dot_rows, winners
-    except ImportError:
-        return None, _select
-    return dot_rows, winners
+    unit = np.zeros_like(rows)
+    np.divide(rows, lengths, out=unit, where=np.isfinite(lengths) & (lengths > 0))
+    return unit
 
 
 class FloatMatrix:
@@ -77,15 +60,16 @@ class FloatMatrix:
         queries = unit_rows(queries)
         best = np.empty((len(queries), 0), dtype=np.intp)
         values = np.empty(best.shape, dtype=np.float32)
-        dot, select = _kernels()
+        from ._numba import dot_rows, winners
+
         width = max(1, budget // (4 * len(queries) + 16))
         for start in range(0, len(self.rows), width):
             rows = self.rows[start:start + width]
-            if dot is not None and len(queries) == 1:
-                scores = dot(rows, queries[0])[None, :]
+            if len(queries) == 1:
+                scores = dot_rows(rows, queries[0])[None, :]
             else:
                 scores = queries @ rows.T
-            positions = np.stack([select(row, min(k, len(row))) for row in scores])
+            positions = np.stack([winners(row, min(k, len(row))) for row in scores])
             local = np.take_along_axis(scores, positions, axis=1)
             if len(rows) == len(self.rows):
                 return self.keys[positions]

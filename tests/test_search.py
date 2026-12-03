@@ -3,7 +3,7 @@ import sqlite3
 import numpy as np
 import pytest
 
-from scrydb import Index
+from scrydb import Index, MigrationRequiredError
 
 
 DIM = 16
@@ -181,21 +181,20 @@ def test_snapshot_keeps_the_published_search_results(index, tmp_path):
 
 
 def test_conversion_preserves_search_and_later_updates(tmp_path):
-    import sqlite_vec
+    import gzip
+    from pathlib import Path
 
-    target = tmp_path / "new.db"
-    first, second = _vec(0), _vec(1)
-    with Index.open(tmp_path / "old.db", vec_ext_path=sqlite_vec.loadable_path()) as old:
-        old.index_documents([{"id": "a", "text": "alpha", "emb": first},
-                             {"id": "b", "text": "beta", "emb": second}])
-        old.index_queries([{"id": "q", "emb": first}, {"id": "r", "emb": second}])
-        options = dict(mode="semantic", precision="float", top_k=1)
-        expected = old.batch_search(**options)
-        old.migrate(target)
+    old = tmp_path / "old.db"
+    fixture = Path(__file__).with_name("data") / "legacy.db.gz"
+    old.write_bytes(gzip.decompress(fixture.read_bytes()))
+    with pytest.raises(MigrationRequiredError, match=r"Index\.migrate"):
+        Index.open(old)
 
-        with Index.open(target) as reader, Index.open(target) as writer:
-            assert reader.batch_search(**options) == expected
-            writer.index_documents([{"id": "a", "text": "revised", "emb": second},
-                                    {"id": "c", "text": "gamma", "emb": first}])
-            assert reader.batch_search(**options)["q"][0].id == "c"
-        assert old.batch_search(**options) == expected
+    target = Index.migrate(old)
+    options = dict(mode="semantic", precision="float", top_k=1)
+    with Index.open(target) as reader, Index.open(target) as writer:
+        assert [hits[0].id for hits in reader.batch_search(**options).values()] == ["a", "b"]
+        writer.index_documents([{"id": "a", "text": "revised", "emb": _vec(1)},
+                                {"id": "c", "text": "gamma", "emb": _vec(0)}])
+        assert reader.batch_search(**options)["q"][0].id == "c"
+    assert old.read_bytes() == gzip.decompress(fixture.read_bytes())

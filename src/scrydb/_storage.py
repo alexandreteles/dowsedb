@@ -5,16 +5,28 @@ from contextlib import closing
 from importlib.resources import files
 from pathlib import Path
 
+import numpy as np
+
 from ._matrix import FloatMatrix, workspace
 
 
-def enable(conn):
-    library = files("sqlite_vector") / "binaries" / "vector"
-    conn.enable_load_extension(True)
+def enable(conn, path):
+    if path == "auto":
+        path = files("sqlite_vector") / "binaries" / "vector"
     try:
-        conn.load_extension(str(library))
+        conn.enable_load_extension(True)
+    except AttributeError as exc:
+        raise RuntimeError("Use a Python build with SQLite enable_load_extension support, such as uv or Homebrew.") from exc
+    try:
+        conn.load_extension(str(path))
+        conn.execute("SELECT vector_version()")
+    except sqlite3.OperationalError as exc:
+        raise RuntimeError(f"Cannot load sqlite-vector from {str(path)!r}: {exc}") from exc
     finally:
         conn.enable_load_extension(False)
+
+
+def metadata(conn):
     conn.execute("CREATE TABLE IF NOT EXISTS scry_vectors(name TEXT PRIMARY KEY, dim INTEGER NOT NULL)")
 
 
@@ -24,17 +36,32 @@ def init(conn, table, precision, dim):
     conn.execute("SELECT vector_init(?, 'embedding', ?)", (table, f"type={kind},distance={metric},dimension={dim}"))
 
 
-def scan(conn, table, precision, dim, value, expr, k):
-    init(conn, table, precision, dim)
-    rows = conn.execute(f"SELECT rowid FROM vector_full_scan(?, 'embedding', {expr}, ?)", (table, value, k))
-    return [rowid for rowid, in rows]
+def encode(vector, precision):
+    if precision == "binary":
+        return np.packbits(vector > 0, bitorder="little").tobytes()
+    if precision == "int8":
+        from ._numba import quantize_int8
+        return quantize_int8(vector).tobytes()
+    return vector.tobytes()
 
 
 def byte_size(precision, dim):
-    return {"float": dim * 4, "int8": dim, "binary": dim // 8}[precision]
+    return {"float": dim * 4, "int8": dim, "binary": (dim + 7) // 8}[precision]
+
+
+def batch_dimension(rows):
+    dim = rows[0][1].size
+    for _, vector in rows:
+        if vector.ndim != 1 or not 1 <= vector.size <= 8192 or not np.isfinite(vector).all():
+            raise ValueError("Expected a finite, one-dimensional embedding with 1 to 8192 components")
+        if vector.size != dim:
+            raise sqlite3.OperationalError("Dimension mismatch within embedding batch")
+    return dim
 
 
 def create(conn, table, precision, dim):
+    if not 1 <= dim <= 8192:
+        raise ValueError(f"Unsupported embedding dimension {dim} in {table}")
     size = byte_size(precision, dim)
     conn.execute(f"CREATE TABLE {table}(rowid INTEGER PRIMARY KEY, embedding BLOB NOT NULL "
                  f"CHECK(typeof(embedding)='blob' AND length(embedding)={size}))")
@@ -53,18 +80,6 @@ def _track_float_writes(conn, table):
                      f"DELETE FROM scry_float_changes WHERE seq <= last_insert_rowid() - {keep}; END")
 
 
-def copy_table(conn, table, create_destination):
-    conn.execute(f"CREATE TEMP TABLE scry_copy AS SELECT rowid AS id, embedding FROM {table} ORDER BY rowid")
-    conn.execute(f"DROP TABLE {table}")
-    create_destination()
-    conn.execute(f"INSERT INTO {table}(rowid,embedding) SELECT id,embedding FROM temp.scry_copy ORDER BY id")
-    mismatch = conn.execute(f"SELECT 1 FROM temp.scry_copy AS s LEFT JOIN {table} AS v ON v.rowid=s.id "
-                            "WHERE v.embedding IS NOT s.embedding LIMIT 1").fetchone()
-    if mismatch:
-        raise sqlite3.IntegrityError(f"Vector data changed during conversion of {table}")
-    conn.execute("DROP TABLE temp.scry_copy")
-
-
 _refreshes = ThreadPoolExecutor(max_workers=1)
 
 
@@ -78,17 +93,12 @@ def _read_committed(path, dim):
 class LiveFloats:
     """Rescore changed row IDs against the current transaction, including replacements and deletions."""
     def __init__(self):
-        self.first_read = True
         self.matrix = None
         self.version = 0
         self.work = 0
         self.pending = None
 
     def candidates(self, conn, dim, queries, k):
-        if self.first_read:
-            self.first_read = False
-            if len(queries) == 1:
-                return [scan(conn, "vec_documents_float", "float", dim, queries[0].tobytes(), "?", k)]
         dirty = self._changes(conn, dim, len(queries))
         # At most len(dirty) old winners can have changed. The SQL join drops deleted records.
         keys = self.matrix.nearest(queries, k + len(dirty), workspace(conn))
@@ -133,4 +143,3 @@ class LiveFloats:
         if self.pending is not None and not self.pending.cancel():
             self.pending.exception()  # Release the worker's SQLite handle before the file can be removed.
         self.pending = self.matrix = None
-        self.first_read = True
