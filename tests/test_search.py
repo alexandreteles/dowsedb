@@ -160,6 +160,11 @@ def test_write_trec_and_to_dataframe(index, tmp_path):
 def test_snapshot_keeps_the_published_search_results(index, tmp_path):
     from scrydb import Snapshot
 
+    query = [1.0, 0.001] + [0.0] * (DIM - 2)
+    index.index_documents([
+        {"id": "near", "text": "nearby", "emb": [1.0] + [0.0] * (DIM - 1)},
+        {"id": "match", "text": "exact", "emb": query},
+    ])
     options = dict(mode="hybrid", rerank="float")
     index.update_metadata({"d0": {"limit": float("inf")}})
     expected = index.batch_search("q0", **options)
@@ -169,6 +174,8 @@ def test_snapshot_keeps_the_published_search_results(index, tmp_path):
     assert index.documents["d0"]["reviewed"] is True
 
     with Snapshot.open(tmp_path / "first") as reader:
+        hit, = reader.search("", query_embedding=query, mode="semantic", precision="float", top_k=1)
+        assert hit.id == "match"
         assert reader.documents["d0"]["limit"] == float("inf")
         assert reader.search("cats and dogs", query_embedding=_vec(0), **options) == expected["q0"]
         assert "reviewed" not in reader.documents["d0"]

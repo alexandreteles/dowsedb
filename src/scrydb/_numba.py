@@ -4,14 +4,41 @@ import heapq
 import numpy as np
 from numba import njit
 
+# A block stores each coordinate of 64 documents contiguously for SIMD.
+PACKED_ROWS = 64
+
+
+@njit(cache=True, fastmath={"contract"})
+def packed_scores(blocks, query):
+    scores = np.empty((len(blocks), PACKED_ROWS), np.float32)
+    totals = np.empty(PACKED_ROWS, np.float32)
+    stop = len(query) // 4 * 4
+    for block in range(len(blocks)):
+        totals[:] = 0
+        # Accumulate four coordinates before writing each running total.
+        for dim in range(0, stop, 4):
+            q0, q1 = query[dim], query[dim + 1]
+            q2, q3 = query[dim + 2], query[dim + 3]
+            for lane in range(PACKED_ROWS):
+                first = blocks[block, dim, lane] * q0 + blocks[block, dim + 1, lane] * q1
+                second = blocks[block, dim + 2, lane] * q2 + blocks[block, dim + 3, lane] * q3
+                totals[lane] += first + second
+        for dim in range(stop, len(query)):
+            for lane in range(PACKED_ROWS):
+                totals[lane] += blocks[block, dim, lane] * query[dim]
+        scores[block] = totals
+    return scores.ravel()
+
 
 @njit(cache=True, fastmath={"reassoc", "contract"})
-def dot_rows(rows, query):
-    scores = np.empty(len(rows), dtype=np.float32)
-    for i in range(len(rows)):
+def dot_rows(rows, query, positions=None):
+    count = len(rows) if positions is None else len(positions)
+    scores = np.empty(count, dtype=np.float32)
+    for i in range(count):
+        row = i if positions is None else positions[i]
         dot = np.float32(0)
         for j in range(len(query)):
-            dot += rows[i, j] * query[j]
+            dot += rows[row, j] * query[j]
         scores[i] = dot
     return scores
 
