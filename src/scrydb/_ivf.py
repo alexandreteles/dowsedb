@@ -225,7 +225,7 @@ def _centroid_sims_f64(centroids, c_norms, q_unit64):
     return sims
 
 
-@njit(cache=True, fastmath={"contract"})
+@njit(inline="always", fastmath={"contract"})
 def _score_block_into(packed, b, query, totals):
     dim = len(query)
     stop = dim // 4 * 4
@@ -621,7 +621,7 @@ def _seed_batch_masks_ser(
     return keep, cutoffs
 
 
-@njit(cache=True, fastmath={"contract"})
+@njit(inline="always", fastmath={"contract"})
 def _max64(totals):
     m = totals[0]
     for lane in range(1, PACKED_ROWS):
@@ -630,7 +630,7 @@ def _max64(totals):
     return m
 
 
-@njit(cache=True, fastmath={"contract"})
+@njit(inline="always", fastmath={"contract"})
 def _tile_quad_4q(packed, b, q_scaled, qi, k0, k1, k2, k3, t0, t1, t2, t3, cutoffs, hits):
     for lane in range(PACKED_ROWS):
         t0[lane] = np.float32(0.0)
@@ -656,7 +656,7 @@ def _tile_quad_4q(packed, b, q_scaled, qi, k0, k1, k2, k3, t0, t1, t2, t3, cutof
         hits[b, qi + 3] = np.uint8(1)
 
 
-@njit(cache=True, fastmath={"contract"})
+@njit(inline="always", fastmath={"contract"})
 def _tile_single_q(packed, b, q_scaled, qi, t0, cutoffs, hits):
     dim = q_scaled.shape[1]
     stop = dim // 4 * 4
@@ -677,7 +677,7 @@ def _tile_single_q(packed, b, q_scaled, qi, t0, cutoffs, hits):
         hits[b, qi] = np.uint8(1)
 
 
-@njit(cache=True, fastmath={"contract"})
+@njit(inline="always", fastmath={"contract"})
 def _tile_block_4q(packed, b, keep_bn, q_scaled, cutoffs, hits_bn, t0, t1, t2, t3):
     nq = len(q_scaled)
     q_stop = nq // 4 * 4
