@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import numpy as np
 
+from ._ivf import IVF_MIN_DOCS, IVFIndex
 from ._numba import (
     PACKED_ROWS,
     cosine_similarities,
     dot_rows_scaled,
+    hamming_batch,
     hamming_selected,
-    hamming_topk,
     packed_scores,
     row_norms,
     winners,
@@ -45,7 +46,7 @@ def _open_array(path):
 def _pack_float(rows, norms, directory, budget):
     count, dim = rows.shape
     if count == 0 or not np.all(norms > 0.0):
-        return None
+        return None, None
     width = PACKED_ROWS * max(1, budget // (PACKED_ROWS * dim * 16))
     peaks = np.zeros(dim, dtype=np.float64)
     for start in range(0, count, width):
@@ -53,7 +54,9 @@ def _pack_float(rows, norms, directory, budget):
         unit = rows[start:stop].astype(np.float64) / norms[start:stop, None]
         peaks = np.maximum(peaks, np.abs(unit).max(axis=0))
     if not np.isfinite(peaks).all():
-        return None
+        return None, None
+    if count >= IVF_MIN_DOCS:
+        return None, IVFIndex.build(rows, norms, peaks, directory, budget)
 
     scales = np.maximum((peaks / 127.0).astype(np.float32), np.finfo(np.float32).tiny)
     scales64 = scales.astype(np.float64)
@@ -70,7 +73,7 @@ def _pack_float(rows, norms, directory, budget):
         codes.reshape(-1, dim)[:stop - start] = quant
         dest[:] = codes.swapaxes(1, 2)
     np.save(directory / "float-scales.npy", scales)
-    return packed, scales
+    return (packed, scales), None
 
 
 def _prepare_query(query_arr):
@@ -169,15 +172,15 @@ class BinaryMatrix(_VectorMatrix):
         padded[:self.byte_width] = np.frombuffer(blob, dtype=np.uint8)
         return padded.view(np.uint64)
 
-    def search(self, query_blobs: list[bytes], k: int, _budget: int = 0):
-        results = []
-        for blob in query_blobs:
-            if k <= 0 or len(self.rows) == 0:
-                results.append(([], []))
-                continue
-            pos, dists = hamming_topk(self.rows, self._query_words(blob), k)
-            results.append((self.keys[pos].tolist(), dists.tolist()))
-        return results
+    def search(self, query_blobs: list[bytes], k: int, _budget: int = 0, *, nprobe: "int | None" = None):
+        if k <= 0 or len(self.rows) == 0 or not query_blobs:
+            return [([], []) for _ in query_blobs]
+        q_words = np.stack([self._query_words(blob) for blob in query_blobs])
+        pos_mat, dist_mat = hamming_batch(self.rows, q_words, k)
+        return [
+            (self.keys[pos_mat[i]].tolist(), dist_mat[i].tolist())
+            for i in range(len(query_blobs))
+        ]
 
     def score_rowids(self, query_blob: bytes, rowids, k: int):
         if k <= 0:
@@ -197,7 +200,7 @@ class _CosineMatrix(_VectorMatrix):
     _TABLE = ""
     _DTYPE = np.float32
 
-    def __init__(self, keys, rows, norms, packed=None):
+    def __init__(self, keys, rows, norms, packed=None, ivf=None):
         super().__init__(keys, rows)
         self.norms = norms
         inv = np.zeros(len(norms), dtype=np.float32)
@@ -205,6 +208,7 @@ class _CosineMatrix(_VectorMatrix):
         np.divide(1.0, norms, out=inv, where=valid, casting="unsafe")
         self.inv_norms_f32 = inv
         self.packed = packed
+        self.ivf = ivf
         nonzero = norms[valid]
         if len(nonzero) == 0:
             self.safe_f32 = True
@@ -238,22 +242,24 @@ class _CosineMatrix(_VectorMatrix):
                 rows[start:stop] = chunk
                 norms[start:stop] = row_norms(chunk)
                 start = stop
-        packed = None
+        packed, ivf = None, None
         if directory is not None and cls._PREFIX == "float":
-            packed = _pack_float(rows, norms, directory, max(_MIN_WINDOW_BUDGET, workspace(conn)))
-        return cls(keys, rows, norms, packed)
+            packed, ivf = _pack_float(rows, norms, directory, max(_MIN_WINDOW_BUDGET, workspace(conn)))
+        return cls(keys, rows, norms, packed, ivf)
 
     @classmethod
     def open(cls, directory, _dim: int = 0):
         keys = _open_array(directory / f"{cls._PREFIX}-rowids.npy")
         rows = _open_array(directory / f"{cls._PREFIX}.npy")
         norms = _open_array(directory / f"{cls._PREFIX}-norms.npy")
-        packed = None
+        packed, ivf = None, None
         if cls._PREFIX == "float":
-            scales_path = directory / "float-scales.npy"
-            if scales_path.exists():
-                packed = (_open_array(directory / "float-i8.npy"), np.load(scales_path))
-        return cls(keys, rows, norms, packed)
+            ivf = IVFIndex.open(directory, _open_array)
+            if ivf is None:
+                scales_path = directory / "float-scales.npy"
+                if scales_path.exists():
+                    packed = (_open_array(directory / "float-i8.npy"), np.load(scales_path))
+        return cls(keys, rows, norms, packed, ivf)
 
     def _exact_topk(self, candidates, q64, q_norm: float, k: int):
         exact = cosine_similarities(self.rows, self.norms, q64, q_norm, candidates)
@@ -277,9 +283,15 @@ class _CosineMatrix(_VectorMatrix):
         candidates = np.flatnonzero(estimates >= cutoff)
         return self._exact_topk(candidates, q64, q_norm, k)
 
-    def _scan_one(self, q64, q_norm: float, q_unit, k: int):
+    def _scan_one(self, q64, q_norm: float, q_unit, k: int, nprobe: "int | None" = None):
         if len(self.rows) <= k or not self.safe_f32:
             return self._exact_topk(None, q64, q_norm, k)
+        if self.ivf is not None:
+            if nprobe is not None:
+                cands = self.ivf.candidates_approx_one(self.rows, self.norms, q64, q_norm, q_unit, k, nprobe)
+            else:
+                cands = self.ivf.candidates_exact_one(self.rows, self.norms, q64, q_norm, q_unit, k)
+            return self._exact_topk(cands, q64, q_norm, k)
         if self.packed is not None:
             return self._packed_search_one(q64, q_norm, q_unit, k)
         approx = dot_rows_scaled(self.rows, self.inv_norms_f32, q_unit.astype(np.float32))
@@ -346,17 +358,26 @@ class _CosineMatrix(_VectorMatrix):
                 prepared.append(item)
         return valid_idx, prepared
 
-    def search(self, query_blobs: list[bytes], k: int, budget: int = _MIN_WINDOW_BUDGET):
+    def search(
+        self,
+        query_blobs: list[bytes],
+        k: int,
+        budget: int = _MIN_WINDOW_BUDGET,
+        *,
+        nprobe: "int | None" = None,
+    ):
         results = [([], []) for _ in query_blobs]
         if k <= 0 or len(self.rows) == 0:
             return results
         valid_idx, prepared = self._prepare_valid_queries(query_blobs)
         if not valid_idx:
             return results
-        if self._use_batch_sgemm(len(valid_idx), k):
+        if self.ivf is not None and self.safe_f32 and len(self.rows) > k and len(valid_idx) > 1:
+            batch_res = self.ivf.search_batch(self.keys, self.rows, self.norms, prepared, k, budget, nprobe=nprobe)
+        elif self._use_batch_sgemm(len(valid_idx), k):
             batch_res = self._batch_sgemms(prepared, k, budget)
         else:
-            batch_res = [self._scan_one(*item, k) for item in prepared]
+            batch_res = [self._scan_one(*item, k, nprobe=nprobe) for item in prepared]
         for i, res in zip(valid_idx, batch_res):
             results[i] = res
         return results

@@ -246,3 +246,61 @@ def test_rerank_trec_scores_and_query_edge_cases(tmp_path):
             idx.index_documents([{"id": "d2", "text": "b", "emb": [1.0] * 11}], store_full_embeddings=False)
         with pytest.raises(sqlite3.DatabaseError):
             idx.search("", query_embedding=[1.0] * 11, mode="semantic", precision="binary")
+
+
+def test_large_snapshot_exact_and_nprobe_search(tmp_path):
+    from scrydb import Snapshot
+
+    rng = np.random.default_rng(0)
+    n_docs = 4200
+    vecs = rng.standard_normal((n_docs, DIM)).astype(np.float32)
+    # Scatter exact ties across document IDs to verify deterministic ascending-ID tie-breaking.
+    for i in range(50, n_docs, 200):
+        vecs[i] = vecs[50]
+    docs = [{"id": f"d{i:04d}", "text": f"doc {i}", "emb": vecs[i]} for i in range(n_docs)]
+    queries = [
+        {"id": "q0", "text": "q0", "emb": vecs[50]},
+        {"id": "q1", "text": "q1", "emb": -vecs[50]},
+        {"id": "q2", "text": "q2", "emb": rng.standard_normal(DIM).astype(np.float32)},
+        {"id": "q3", "text": "q3", "emb": rng.standard_normal(DIM).astype(np.float32)},
+    ]
+
+    db_path = tmp_path / "large.db"
+    snap_dir = tmp_path / "large_snap"
+    with Index.open(db_path) as idx:
+        idx.index_documents(docs, batch_size=1000)
+        idx.index_queries(queries)
+        expected = idx.batch_search(mode="semantic", precision="float", top_k=10, include_documents=False)
+        Snapshot.build(idx, snap_dir)
+
+    with Snapshot.open(snap_dir) as reader:
+        # Default exact search (single & batch) matches live Index bit-for-bit, including ties.
+        exact_batch = reader.batch_search(mode="semantic", precision="float", top_k=10, include_documents=False)
+        assert exact_batch == expected
+        for q in queries:
+            exact_one = reader.search("", query_embedding=q["emb"], mode="semantic", precision="float", top_k=10)
+            assert [(h.id, h.cosine_similarity) for h in exact_one] == [
+                (h.id, h.cosine_similarity) for h in expected[q["id"]]
+            ]
+        # nprobe >= cluster count matches exact search.
+        full_probe = reader.batch_search(
+            mode="semantic", precision="float", top_k=10, include_documents=False, nprobe=10_000
+        )
+        assert full_probe == expected
+        # Approximate nprobe returns sorted hits and agrees between single and batch search.
+        approx_batch = reader.batch_search(
+            mode="semantic", precision="float", top_k=10, include_documents=False, nprobe=4
+        )
+        for q in queries:
+            approx_one = reader.search(
+                "", query_embedding=q["emb"], mode="semantic", precision="float", top_k=10, nprobe=4
+            )
+            assert approx_one
+            assert [(h.id, h.cosine_similarity) for h in approx_one] == [
+                (h.id, h.cosine_similarity) for h in approx_batch[q["id"]]
+            ]
+        for bad in (0, -1, True):
+            with pytest.raises(ValueError):
+                reader.search("", query_embedding=queries[0]["emb"], mode="semantic", precision="float", nprobe=bad)
+            with pytest.raises(ValueError):
+                reader.batch_search(mode="semantic", precision="float", nprobe=bad)

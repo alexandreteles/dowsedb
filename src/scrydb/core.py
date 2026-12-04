@@ -150,6 +150,14 @@ def _normalize_precision(value: str) -> str:
     return value
 
 
+def _validate_nprobe(nprobe: "int | None") -> "int | None":
+    if nprobe is None:
+        return None
+    if isinstance(nprobe, bool) or not isinstance(nprobe, int) or nprobe < 1:
+        raise ValueError("nprobe must be a positive integer")
+    return nprobe
+
+
 def _valid_distance(precision: str, value) -> bool:
     return value is not None and (precision == "binary" or isfinite(value))
 
@@ -822,6 +830,7 @@ class Index:
         *,
         bm25_text_weight: "float | None" = None,
         query_embedding=None,
+        nprobe: "int | None" = None,
     ) -> list[SearchResult]:
         """Run one query, return a ranked list of :class:`SearchResult`.
 
@@ -867,6 +876,7 @@ class Index:
         """
         text_weight = self._bm25_text_weight(bm25_text_weight, bm25_b, bm25_k1)
         rerank_with = self._normalize_rerank(rerank)
+        nprobe = _validate_nprobe(nprobe)
         vectors = _supplied_vectors(query_embedding, mode, rerank_with)
         if mode == "lexical":
             base_limit = rerank_depth if rerank_with else top_k
@@ -881,6 +891,7 @@ class Index:
                 precision=_normalize_precision(precision),
                 rerank=rerank_with,
                 rerank_depth=rerank_depth,
+                nprobe=nprobe,
             )
         elif mode == "hybrid":
             lexical = self._lexical_rank(query, limit=candidate_limit, text_weight=text_weight)
@@ -891,6 +902,7 @@ class Index:
                 precision=_normalize_precision(precision),
                 rerank=rerank_with,
                 rerank_depth=rerank_depth,
+                nprobe=nprobe,
             )
             ranked = self._reciprocal_rank_fusion(lexical, semantic, rrf_k)
         else:
@@ -916,6 +928,7 @@ class Index:
         *,
         bm25_text_weight: "float | None" = None,
         include_documents: bool = True,
+        nprobe: "int | None" = None,
     ) -> Run:
         """Run many stored queries, return a :class:`Run`.
 
@@ -939,13 +952,14 @@ class Index:
         """
         text_weight = self._bm25_text_weight(bm25_text_weight, bm25_b, bm25_k1)
         rerank_with = self._normalize_rerank(rerank)
+        nprobe = _validate_nprobe(nprobe)
         if mode not in ("lexical", "semantic", "hybrid"):
             raise ValueError(f"Unknown mode {mode!r}; expected 'lexical', 'semantic', or 'hybrid'.")
         precision_n = _normalize_precision(precision) if mode in ("semantic", "hybrid") else None
         ids = self._resolve_query_ids(queries)
         run = Run()
         desc = f"batch_search(mode={mode!r}, rerank={rerank_with!r})"
-        dense_options = dict(precision=precision_n, rerank=rerank_with, rerank_depth=rerank_depth)
+        dense_options = dict(precision=precision_n, rerank=rerank_with, rerank_depth=rerank_depth, nprobe=nprobe)
         precisions = {precision_n, rerank_with} - {None} if mode in ("semantic", "hybrid") else set()
         inputs = self._batch_query_inputs(ids, precisions, need_text=mode != "semantic")
         inputs = tqdm(inputs, total=len(ids), desc=desc, unit="queries")
@@ -980,7 +994,10 @@ class Index:
         return self._reciprocal_rank_fusion(lexical, semantic, rrf_k)
 
     def _semantic_batch(self, inputs, k, documents, options):
-        precision, rerank, rerank_depth = options["precision"], options["rerank"], options["rerank_depth"]
+        precision = options["precision"]
+        rerank = options["rerank"]
+        rerank_depth = options["rerank_depth"]
+        nprobe = options.get("nprobe")
         if rerank == precision:
             raise ValueError(
                 f"mode='semantic' is already {precision!r}-ranked; rerank={rerank!r} would "
@@ -993,7 +1010,7 @@ class Index:
                 ranked = self._semantic_rank(vectors=vectors, limit=k, **options)
                 run[qid] = self._materialize(ranked, k, include_documents=documents)
             return run
-        return self._matrix_batch(inputs, k, documents, precision, rerank, rerank_depth)
+        return self._matrix_batch(inputs, k, documents, precision, rerank, rerank_depth, nprobe)
 
     def _rerank_batch_hit(self, vectors, s1_rowids, s1_scores, precision, rerank, rerank_dim, rerank_matrix, k):
         s1_field, r_field = _SCORE_FIELD[precision], _SCORE_FIELD[rerank]
@@ -1035,7 +1052,7 @@ class Index:
             needed_rowids.extend(rid for rid, _ in hits)
         return per_query, needed_rowids
 
-    def _matrix_batch(self, inputs, k, include_documents, precision, rerank, rerank_depth):
+    def _matrix_batch(self, inputs, k, include_documents, precision, rerank, rerank_depth, nprobe=None):
         if k < 0 or (rerank and rerank_depth < 0):
             raise ValueError("limit must be non-negative")
         run = Run()
@@ -1051,7 +1068,7 @@ class Index:
                     continue
             dim, matrix, rerank_dim, rerank_matrix = loaded
             blobs = [self._resolve_query_blob(precision, v, dim) for _, _, v in batch]
-            stage1 = matrix.search(blobs, first_limit, budget)
+            stage1 = matrix.search(blobs, first_limit, budget, nprobe=nprobe)
             per_query, needed_rowids = self._collect_batch_hits(
                 batch, stage1, precision, rerank, rerank_dim, rerank_matrix, k
             )
@@ -1195,6 +1212,7 @@ class Index:
         rerank: "str | None" = None,
         rerank_depth: int = 200,
         vectors=None,
+        nprobe: "int | None" = None,
     ):
         if rerank == precision:
             raise ValueError(
@@ -1206,14 +1224,14 @@ class Index:
             required = {precision, rerank} if rerank else {precision}
             vectors, = self._query_vectors([(None, query_text)], required)
         if rerank and self._committed_read:
-            return self._semantic_rerank_committed(precision, rerank, vectors, rerank_depth, limit)
+            return self._semantic_rerank_committed(precision, rerank, vectors, rerank_depth, limit, nprobe=nprobe)
         first_stage_limit = rerank_depth if rerank else limit
-        base_ranked = self._vec_search(precision, vectors, first_stage_limit)
+        base_ranked = self._vec_search(precision, vectors, first_stage_limit, nprobe=nprobe)
         if not rerank:
             return base_ranked
         return self._rerank_vec(base_ranked, rerank, limit=limit, vectors=vectors)
 
-    def _semantic_rerank_committed(self, precision, rerank, vectors, rerank_depth, limit):
+    def _semantic_rerank_committed(self, precision, rerank, vectors, rerank_depth, limit, *, nprobe=None):
         if rerank_depth < 0 or limit < 0:
             raise ValueError("limit must be non-negative")
         dim = self._require_vector_dim(precision)
@@ -1224,7 +1242,9 @@ class Index:
         blob2 = self._resolve_query_blob(rerank, vectors, rerank_dim)
         if not rerank_depth or not limit:
             return []
-        (s1_rowids, s1_scores), = self._matrix(precision, dim).search([blob1], rerank_depth, workspace(self.conn))
+        (s1_rowids, s1_scores), = self._matrix(precision, dim).search(
+            [blob1], rerank_depth, workspace(self.conn), nprobe=nprobe
+        )
         if not s1_rowids:
             return []
         r_rowids, r_scores = self._matrix(rerank, rerank_dim).score_rowids(blob2, s1_rowids, limit)
@@ -1442,6 +1462,8 @@ class Index:
         vectors: dict,
         limit: int,
         candidate_ids: "list[str] | None" = None,
+        *,
+        nprobe: "int | None" = None,
     ):
         """Return the best matches at the requested precision, with their scores."""
         if limit < 0:
@@ -1455,7 +1477,7 @@ class Index:
         if self._committed_read:
             matrix = self._matrix(precision, dim)
             if candidate_ids is None:
-                (rowids, scores), = matrix.search([value], limit, workspace(self.conn))
+                (rowids, scores), = matrix.search([value], limit, workspace(self.conn), nprobe=nprobe)
             else:
                 cand_rowids = list(self._rowids_for_ids("documents", candidate_ids).values())
                 rowids, scores = matrix.score_rowids(value, cand_rowids, limit)

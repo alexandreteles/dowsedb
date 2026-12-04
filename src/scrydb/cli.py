@@ -113,6 +113,7 @@ def _search_options(args: argparse.Namespace) -> dict:
     return dict(
         mode=args.mode, top_k=args.top_k, rerank=args.rerank, precision=args.precision,
         rerank_depth=args.rerank_depth, candidate_limit=args.candidate_limit, rrf_k=args.rrf_k,
+        nprobe=args.nprobe,
     )
 
 
@@ -258,6 +259,11 @@ def _add_search_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--top-k", type=int, default=int(_env("SCRYDB_TOP_K", "10")), help="env: SCRYDB_TOP_K (default: %(default)s)"
+    )
+    nprobe_env = _env("SCRYDB_NPROBE")
+    parser.add_argument(
+        "--nprobe", type=int, default=int(nprobe_env) if nprobe_env is not None else None,
+        help="Optional approximate float search probes on snapshots; omit for exact search (env: SCRYDB_NPROBE)",
     )
 
 

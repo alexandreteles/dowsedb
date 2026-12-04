@@ -119,6 +119,10 @@ with Snapshot.open("snapshot-001") as reader:
     hits = reader.search("lung development")
 ```
 
+For faster approximate `precision="float"` search on large snapshots, pass
+`nprobe` (for example `nprobe=64`) to `search()` or `batch_search()`; omit it
+for exact search.
+
 ## Installing
 
 ```bash
