@@ -10,11 +10,10 @@ PACKED_ROWS = 64
 
 @njit(cache=True, fastmath={"contract"})
 def packed_scores(blocks, query):
-    scores = np.empty((len(blocks), PACKED_ROWS), np.float32)
-    totals = np.empty(PACKED_ROWS, np.float32)
+    scores = np.zeros((len(blocks), PACKED_ROWS), np.float32)
     stop = len(query) // 4 * 4
     for block in range(len(blocks)):
-        totals[:] = 0
+        totals = scores[block]
         # Accumulate four coordinates before writing each running total.
         for dim in range(0, stop, 4):
             q0, q1 = query[dim], query[dim + 1]
@@ -26,7 +25,6 @@ def packed_scores(blocks, query):
         for dim in range(stop, len(query)):
             for lane in range(PACKED_ROWS):
                 totals[lane] += blocks[block, dim, lane] * query[dim]
-        scores[block] = totals
     return scores.ravel()
 
 
