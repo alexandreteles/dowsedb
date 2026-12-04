@@ -89,7 +89,7 @@ If you already have a query vector, pass it to
 `idx.search("lung development", mode="hybrid", query_embedding=vector)`.
 Use the query encoder that matches the document vectors.
 
-If an old vector index or snapshot requires migration, convert it once.
+If an older index or snapshot requires migration, convert it once.
 
 ```python
 from scrydb import Index
@@ -131,25 +131,6 @@ Or with [uv](https://docs.astral.sh/uv/) (faster, and manages the virtualenv for
 uv venv && uv pip install scrydb
 # or, inside a uv-managed project:
 uv add scrydb
-```
-
-Dense search requires a Python build whose `sqlite3` module supports
-`enable_load_extension()` — true for Homebrew, pyenv, and
-[uv](https://docs.astral.sh/uv/)-managed builds on macOS, virtually all
-Linux distro packages, and the official Windows builds, but **not** for
-macOS Pythons that link against Apple's SQLite, which disables extension
-loading. That includes macOS's system Python and the CPython that
-`actions/setup-python` installs on GitHub Actions runners. If you hit a
-`RuntimeError` mentioning `enable_load_extension`, switch to Python from
-Homebrew (`brew install python`), uv (`uv python install <version>`), or
-pyenv (`PYTHON_CONFIGURE_OPTS='--enable-loadable-sqlite-extensions'
-pyenv install <version>`).
-
-If you'd rather not load the extension at all, you can still install and
-use scrydb for lexical (BM25) search only — just disable it explicitly:
-
-```python
-Index.open("idx.db", vec_ext_path=None)
 ```
 
 ### Try the CLI without installing (uvx)
@@ -232,9 +213,6 @@ For embedded inputs, the CLI stores binary and float vectors by default.
 Pass `--no-store-full` to `index` or `auto` to omit the float copy for
 documents and stored queries. Add `--store-int8` to keep an int8 copy as
 well. A float rerank requires stored float document vectors.
-
-To use a specific sqlite-vector build, pass its library path to
-`Index.open("idx.db", vec_ext_path=path)`. The default uses the installed library.
 
 ## Development / editable installs
 

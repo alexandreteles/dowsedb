@@ -160,16 +160,20 @@ def test_write_trec_and_to_dataframe(index, tmp_path):
 def test_snapshot_keeps_the_published_search_results(index, tmp_path):
     from scrydb import Snapshot
 
-    query = [1.0, 0.001] + [0.0] * (DIM - 2)
+    query = [1.0, 0.0001] + [0.0] * (DIM - 2)
     index.index_documents([
         {"id": "near", "text": "nearby", "emb": [1.0] + [0.0] * (DIM - 1)},
         {"id": "match", "text": "exact", "emb": query},
-    ])
+    ], store_int8_embeddings=True)
     options = dict(mode="hybrid", rerank="float")
     index.update_metadata({"d0": {"limit": float("inf")}})
     with pytest.raises(ValueError):
         index.update_metadata({"d0": {"tag": "x"}}, id_field="docid")
     expected = index.batch_search("q0", **options)
+    expected_by_precision = {
+        p: index.batch_search("q0", mode="semantic", precision=p)["q0"]
+        for p in ("binary", "int8", "float")
+    }
     snap_dir = tmp_path / "generations" / "first"
     Snapshot.build(index, snap_dir)
     index.update_metadata({"d0": {"reviewed": True}})
@@ -179,6 +183,8 @@ def test_snapshot_keeps_the_published_search_results(index, tmp_path):
     with Snapshot.open(snap_dir) as reader:
         hit, = reader.search("", query_embedding=query, mode="semantic", precision="float", top_k=1)
         assert hit.id == "match"
+        for precision, expected_hits in expected_by_precision.items():
+            assert reader.batch_search("q0", mode="semantic", precision=precision)["q0"] == expected_hits
         assert reader.documents["d0"]["limit"] == float("inf")
         assert reader.search("cats and dogs", query_embedding=_vec(0), **options) == expected["q0"]
         assert "reviewed" not in reader.documents["d0"]
@@ -207,21 +213,24 @@ def test_conversion_preserves_search_and_later_updates(tmp_path):
         writer.index_documents([{"id": "a", "text": "revised", "emb": _vec(1)},
                                 {"id": "c", "text": "gamma", "emb": _vec(0)}])
         assert reader.batch_search(**options)["q"][0].id == "c"
+        assert [h.id for h in reader.search("revised", mode="lexical")] == ["a"]
     assert old.read_bytes() == gzip.decompress(fixture.read_bytes())
 
 
 def test_rerank_trec_scores_and_query_edge_cases(tmp_path):
     with Index.open(tmp_path / "edge.db") as idx:
         idx.index_documents([
-            {"id": "d1", "text": "42 alpha", "emb": [8, -1, 1, 1, 1, 1, 1, 1]},
+            {"id": "z", "text": "42 alpha", "emb": [8, -1, 1, 1, 1, 1, 1, 1]},
+            {"id": "a", "text": "42 tie", "emb": [8, -1, 1, 1, 1, 1, 1, 1]},
             {"id": "d2", "text": "42 beta", "emb": [1, 8, 1, 1, 1, 1, 1, 1]},
             {"id": "dzero", "text": "42 zero", "emb": [0] * 8},
         ])
         idx.index_queries([{"id": "q", "text": 42, "emb": [8, 1, 1, 1, 1, 1, 1, 1]}])
 
-        # Non-string stored query text and zero-vector document during lexical -> float rerank.
-        reranked = idx.batch_search("q", mode="lexical", rerank="float", top_k=2)["q"]
-        assert [r.id for r in reranked] == ["d1", "d2"]
+        # Tie-breaking by external ID is consistent across full search and reranking.
+        assert idx.batch_search("q", mode="semantic", precision="float", top_k=1)["q"][0].id == "a"
+        reranked = idx.batch_search("q", mode="lexical", rerank="float", top_k=3)["q"]
+        assert [r.id for r in reranked] == ["a", "z", "d2"]
 
         # Descending-precision rerank writes the rerank score (non-increasing) in TREC output.
         run = idx.batch_search("q", mode="semantic", precision="float", rerank="binary", top_k=2)
@@ -229,3 +238,11 @@ def test_rerank_trec_scores_and_query_edge_cases(tmp_path):
         run.write_trec(out)
         trec_scores = [float(line.split()[4]) for line in out.read_text().strip().splitlines()]
         assert trec_scores[0] >= trec_scores[1]
+
+    # Non-multiple-of-8 binary indexes enforce their true dimension.
+    with Index.open(tmp_path / "dim10.db") as idx:
+        idx.index_documents([{"id": "d1", "text": "a", "emb": [1.0] * 10}], store_full_embeddings=False)
+        with pytest.raises(sqlite3.DatabaseError):
+            idx.index_documents([{"id": "d2", "text": "b", "emb": [1.0] * 11}], store_full_embeddings=False)
+        with pytest.raises(sqlite3.DatabaseError):
+            idx.search("", query_embedding=[1.0] * 11, mode="semantic", precision="binary")

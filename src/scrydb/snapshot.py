@@ -6,10 +6,9 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import _storage
-from ._matrix import FloatMatrix, workspace
+from ._matrix import MATRIX_CLASSES
 from ._migration import SNAPSHOT_ID
-from .core import Index
+from .core import Index, _PRECISIONS
 
 
 class Snapshot(Index):
@@ -32,22 +31,18 @@ class Snapshot(Index):
             db = stage / "index.sqlite"
             with closing(sqlite3.connect(db)) as copy:
                 index.conn.backup(copy)
-            with Index.open(db, vec_ext_path=index._vec_ext_path) as frozen, frozen.conn:
+            with Index.open(db) as frozen, frozen.conn:
                 frozen.conn.execute("PRAGMA journal_mode=DELETE")
-                dim = frozen._dimension("vec_documents_float")
-                if dim is not None:
-                    FloatMatrix.read(frozen.conn, dim, stage)
-                binary = frozen._dimension("vec_documents_binary")
-                if binary is not None and frozen.conn.execute("SELECT 1 FROM vec_documents_binary LIMIT 1").fetchone():
-                    if index._vec_ext_path is None:
-                        _storage.enable(frozen.conn, "auto")
-                    _storage.init(frozen.conn, "vec_documents_binary", "binary", binary)
-                    frozen.conn.execute("SELECT vector_quantize('vec_documents_binary','embedding','qtype=1BIT')")
+                for precision in _PRECISIONS:
+                    dim = frozen._dimension(f"vec_documents_{precision}")
+                    if dim is not None:
+                        MATRIX_CLASSES[precision].read(frozen.conn, dim, stage)
                 frozen.conn.execute(f"PRAGMA application_id={SNAPSHOT_ID}")
             stage.rename(target)
 
     def __init__(self, db_path, vec_ext_path="auto"):
         self.db_path = Path(db_path).resolve()
+        self._mapped: dict[str, object] = {}
         db = self.db_path / "index.sqlite"
         self.conn = sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)
         try:
@@ -55,24 +50,21 @@ class Snapshot(Index):
             if not self._is_snapshot():
                 raise ValueError("Open a generation published by Snapshot.build()")
             self.conn.execute(f"PRAGMA mmap_size={db.stat().st_size}")
-            if vec_ext_path is not None:
-                self._open_vectors()
+            self._open_vectors()
         except BaseException:
+            self._mapped.clear()
             self.conn.close()
             raise
 
-    def _open_vectors(self):
-        if self._dimension("vec_documents_float") is not None:
-            self._mapped = FloatMatrix.open(self.db_path)
-        dim = self._dimension("vec_documents_binary")
-        if dim is not None and self.conn.execute("SELECT 1 FROM vec_documents_binary LIMIT 1").fetchone():
-            _storage.init(self.conn, "vec_documents_binary", "binary", dim)
-            self.conn.execute("SELECT vector_quantize_preload('vec_documents_binary','embedding')")
-            self._binary_scan = "vector_quantize_scan"
+    def _open_vectors(self) -> None:
+        for precision in _PRECISIONS:
+            dim = self._dimension(f"vec_documents_{precision}")
+            if dim is not None:
+                self._mapped[precision] = MATRIX_CLASSES[precision].open(self.db_path, dim)
 
-    def _float_keys(self, queries, dim, k):
-        return self._mapped.nearest(queries, k, workspace(self.conn)).tolist()
+    def _matrix(self, precision: str, dim: int):
+        return self._mapped[precision]
 
-    def close(self):
-        self._mapped = None
+    def close(self) -> None:
+        self._mapped.clear()
         super().close()

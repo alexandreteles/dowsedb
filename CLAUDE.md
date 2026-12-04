@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-`scrydb` is a Python library + CLI for lexical (FTS5/BM25), semantic (sqlite-vector), and hybrid (RRF) search where the raw documents, their embeddings, and the lexical index all live in **one SQLite file**. It targets Information Retrieval benchmarking (TREC run files) as much as interactive use.
+`scrydb` is a Python library + CLI for lexical (FTS5/BM25), semantic (Numba exact search over SQLite), and hybrid (RRF) search where the raw documents, their embeddings, and the lexical index all live in **one SQLite file**. It targets Information Retrieval benchmarking (TREC run files) as much as interactive use.
 
 ## Commands
 
@@ -25,7 +25,7 @@ Releases are tag-driven (`v*` → PyPI via trusted publishing); the workflow har
 
 ## Architecture
 
-Three files carry everything: `src/scrydb/core.py` (~1300 lines, all the logic), `src/scrydb/cli.py` (thin argparse wrapper), `src/scrydb/__init__.py` (re-exports `Index`, `Run`, `SearchResult`, `SentenceEmbedding`).
+Core modules: `src/scrydb/core.py` (public API & query pipeline), `src/scrydb/snapshot.py` (read-only mapped generations), `src/scrydb/_matrix.py` + `src/scrydb/_numba.py` (exact binary/int8/float vector search), `src/scrydb/_storage.py` (vector tables & live cache), `src/scrydb/_migration.py` (layout migration to `user_version = 1`), `src/scrydb/cli.py` (thin argparse wrapper), and `src/scrydb/__init__.py` (re-exports `Index`, `Run`, `SearchResult`, `SentenceEmbedding`, `Snapshot`, `MigrationRequiredError`).
 
 ### The precision abstraction
 
@@ -35,11 +35,12 @@ Each stored precision has a score field: `hamming_distance`, `int8_similarity`, 
 
 ### Schema
 
-- `documents` / `queries` — `(id TEXT PRIMARY KEY, payload TEXT)`, the full row as JSON
-- `documents_fts` — FTS5 virtual table, `tokenize='porter'`
+- `documents` / `queries` — `(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL)`, the full row as JSON
+- `documents_fts` — FTS5 virtual table, `tokenize='porter'`, aligned to `documents.rowid`
+- `scry_vectors` — `(name TEXT PRIMARY KEY, dim INTEGER NOT NULL)`, recording each vector table's true dimension
 - `vec_{documents,queries}_{binary,int8,float}` — created **lazily** by `_ensure_vec_table` on first vector of that precision, because the dimension isn't known until then. A table's dim is fixed by whichever call created it.
 
-Vector rows use the payload rowid. Keep that rowid stable when updating a document or query.
+Vector rows and `documents_fts` rows share the payload `rowid`. Keep that rowid stable when updating a document or query.
 
 ### Query pipeline
 
@@ -48,13 +49,13 @@ Vector rows use the payload rowid. Keep that rowid stable when updating a docume
 Invariants worth preserving:
 
 - Every ranker's score is **higher-is-better**. `_lexical_rank` negates FTS5's `bm25()` for this reason.
-- Stages pass `(doc_id, extra_dict)` pairs; `_rerank_vec` merges the rerank stage's fields *on top of* the base stage's, so a BM25→rerank result carries both `score` and the rerank field. `Run._SCORE_FIELDS` encodes the resulting priority order for the TREC SCORE column — rerank fields must outrank the stale lexical `score`, or eval tools (which read only the SCORE column) silently ignore the rerank stage.
-- `_query_material` prefers a *stored* query embedding over re-encoding the text, so a query searched at `precision="binary"` needs neither a float vector nor a model. This is what makes benchmark reproduction exact.
+- Stages pass `(doc_id, extra_dict)` pairs; `_rerank_vec` merges the rerank stage's fields *on top of* the base stage's, so a reranked result carries both stages' fields. `Run._score()` selects `rrf_score` when present and otherwise uses the most recently added recognized score field so eval tools (which read only the TREC SCORE column) always score by the final ranking stage.
+- `_batch_query_inputs` / `_query_vectors` prefer a *stored* query embedding over re-encoding the text, so a query searched at `precision="binary"` needs neither a float vector nor a model. This is what makes benchmark reproduction exact.
 - Free-form query text goes through `_as_or_query`, an allowlist (`\w+` terms, quoted and OR-joined) rather than a blocklist of FTS5 metacharacters. `raw=True` opts out for callers writing FTS5 syntax themselves.
 
 ### Extension loading
 
-`Index.open(..., vec_ext_path=None)` allows lexical search with extension loading disabled.
+Dense search uses pure SQLite tables and Numba; no loadable SQLite extension is required. `Index.open(..., vec_ext_path=None)` remains accepted for backward compatibility.
 
 ### Model plug-in point
 
