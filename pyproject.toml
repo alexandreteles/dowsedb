@@ -31,7 +31,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-fast-json = []  # Kept for callers that already request this extra.
 dense = ["sentence-transformers>=3.0"]
 eval = ["pandas>=1.5"]
 test = ["pytest>=7"]

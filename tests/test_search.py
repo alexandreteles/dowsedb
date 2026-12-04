@@ -167,13 +167,16 @@ def test_snapshot_keeps_the_published_search_results(index, tmp_path):
     ])
     options = dict(mode="hybrid", rerank="float")
     index.update_metadata({"d0": {"limit": float("inf")}})
+    with pytest.raises(ValueError):
+        index.update_metadata({"d0": {"tag": "x"}}, id_field="docid")
     expected = index.batch_search("q0", **options)
-    Snapshot.build(index, tmp_path / "first")
+    snap_dir = tmp_path / "generations" / "first"
+    Snapshot.build(index, snap_dir)
     index.update_metadata({"d0": {"reviewed": True}})
     index.optimize_fts()
     assert index.documents["d0"]["reviewed"] is True
 
-    with Snapshot.open(tmp_path / "first") as reader:
+    with Snapshot.open(snap_dir) as reader:
         hit, = reader.search("", query_embedding=query, mode="semantic", precision="float", top_k=1)
         assert hit.id == "match"
         assert reader.documents["d0"]["limit"] == float("inf")
@@ -205,3 +208,24 @@ def test_conversion_preserves_search_and_later_updates(tmp_path):
                                 {"id": "c", "text": "gamma", "emb": _vec(0)}])
         assert reader.batch_search(**options)["q"][0].id == "c"
     assert old.read_bytes() == gzip.decompress(fixture.read_bytes())
+
+
+def test_rerank_trec_scores_and_query_edge_cases(tmp_path):
+    with Index.open(tmp_path / "edge.db") as idx:
+        idx.index_documents([
+            {"id": "d1", "text": "42 alpha", "emb": [8, -1, 1, 1, 1, 1, 1, 1]},
+            {"id": "d2", "text": "42 beta", "emb": [1, 8, 1, 1, 1, 1, 1, 1]},
+            {"id": "dzero", "text": "42 zero", "emb": [0] * 8},
+        ])
+        idx.index_queries([{"id": "q", "text": 42, "emb": [8, 1, 1, 1, 1, 1, 1, 1]}])
+
+        # Non-string stored query text and zero-vector document during lexical -> float rerank.
+        reranked = idx.batch_search("q", mode="lexical", rerank="float", top_k=2)["q"]
+        assert [r.id for r in reranked] == ["d1", "d2"]
+
+        # Descending-precision rerank writes the rerank score (non-increasing) in TREC output.
+        run = idx.batch_search("q", mode="semantic", precision="float", rerank="binary", top_k=2)
+        out = tmp_path / "rerank.trec"
+        run.write_trec(out)
+        trec_scores = [float(line.split()[4]) for line in out.read_text().strip().splitlines()]
+        assert trec_scores[0] >= trec_scores[1]
