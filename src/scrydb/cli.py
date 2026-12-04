@@ -39,6 +39,13 @@ def _env(name: str, default: "str | None" = None) -> "str | None":
     return value if value else default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    value = _env(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in ("0", "false", "no", "off")
+
+
 def _rerank_type(value: str):
     normalized = value.lower()
     if normalized in ("none", "false", ""):
@@ -211,12 +218,12 @@ def _add_field_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--store-full", action=argparse.BooleanOptionalAction,
-        default=_env("SCRYDB_STORE_FULL", "true").lower() not in ("0", "false", "no", "off"),
+        default=_env_bool("SCRYDB_STORE_FULL", True),
         help="Store float vectors (default enabled). Use --no-store-full to omit them "
              "(env: SCRYDB_STORE_FULL).",
     )
     parser.add_argument(
-        "--store-int8", action="store_true", default=_env("SCRYDB_STORE_INT8", "") not in ("", "0", "false", "False"),
+        "--store-int8", action="store_true", default=_env_bool("SCRYDB_STORE_INT8", False),
         help="Also store int8-quantized embeddings, in addition to the always-stored binary "
              "embeddings and (by default) full-precision embeddings (env: SCRYDB_STORE_INT8)",
     )
@@ -224,17 +231,17 @@ def _add_field_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_scores_only(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--scores-only", action=argparse.BooleanOptionalAction,
-                        default=_env("SCRYDB_SCORES_ONLY", "true").lower() in ("1", "true", "yes"),
+                        default=_env_bool("SCRYDB_SCORES_ONLY", True),
                         help="Skip loading document payloads for TREC export (default enabled, env: SCRYDB_SCORES_ONLY)")
 
 
 def _add_search_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--rerank-depth", type=int, default=int(_env("SCRYDB_RERANK_DEPTH", "200")),
-                        help="First-stage candidates available for reranking")
+                        help="First-stage candidates available for reranking (env: SCRYDB_RERANK_DEPTH)")
     parser.add_argument("--candidate-limit", type=int, default=int(_env("SCRYDB_CANDIDATE_LIMIT", "50")),
-                        help="Results per branch for hybrid fusion")
+                        help="Results per branch for hybrid fusion (env: SCRYDB_CANDIDATE_LIMIT)")
     parser.add_argument("--rrf-k", type=int, default=int(_env("SCRYDB_RRF_K", "60")),
-                        help="Reciprocal-rank fusion smoothing constant")
+                        help="Reciprocal-rank fusion smoothing constant (env: SCRYDB_RRF_K)")
     parser.add_argument(
         "--mode", choices=["lexical", "semantic", "hybrid"], default=_env("SCRYDB_MODE", "lexical"),
         help="env: SCRYDB_MODE (default: %(default)s)",

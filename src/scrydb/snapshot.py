@@ -26,11 +26,14 @@ class Snapshot(Index):
     @classmethod
     def build(cls, index: Index, directory) -> None:
         """Publish a read-only index to a new directory."""
+        if isinstance(index, Snapshot):
+            raise ValueError("Build snapshots from a writable Index, not an existing Snapshot")
         target = Path(directory).absolute()
         if target.exists():
             raise FileExistsError(target)
         if index.conn.in_transaction:
             raise ValueError("Finish the current transaction before publishing a snapshot")
+        target.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=target.parent) as tmp:
             stage = Path(tmp) / "generation"
             stage.mkdir()
