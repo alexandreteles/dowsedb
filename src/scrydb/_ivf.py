@@ -11,6 +11,7 @@ from ._numba import PACKED_ROWS, cosine_similarities, parallel_enabled
 IVF_MIN_DOCS = 4096
 _F32_EPS = float(np.finfo(np.float32).eps)
 _MIN_BATCH_BUDGET = 16 * 1024 * 1024
+_QUERY_TILE_BYTES = 128 * 1024
 _PAR_IVF_BLOCKS = 256
 _PAR_SELECTED_BLOCKS = 128
 _PAR_BATCH_BLOCKS = 64
@@ -630,7 +631,7 @@ def _max64(totals):
 
 
 @njit(cache=True, fastmath={"contract"})
-def _tile_quad_4q(packed, b, q_scaled, qi, t0, t1, t2, t3, cutoffs, hits):
+def _tile_quad_4q(packed, b, q_scaled, qi, k0, k1, k2, k3, t0, t1, t2, t3, cutoffs, hits):
     for lane in range(PACKED_ROWS):
         t0[lane] = np.float32(0.0)
         t1[lane] = np.float32(0.0)
@@ -645,66 +646,81 @@ def _tile_quad_4q(packed, b, q_scaled, qi, t0, t1, t2, t3, cutoffs, hits):
             t1[lane] += v * q1
             t2[lane] += v * q2
             t3[lane] += v * q3
-    if _max64(t0) >= cutoffs[qi]:
-        hits[qi, b] = np.uint8(1)
-    if _max64(t1) >= cutoffs[qi + 1]:
-        hits[qi + 1, b] = np.uint8(1)
-    if _max64(t2) >= cutoffs[qi + 2]:
-        hits[qi + 2, b] = np.uint8(1)
-    if _max64(t3) >= cutoffs[qi + 3]:
-        hits[qi + 3, b] = np.uint8(1)
+    if k0 and _max64(t0) >= cutoffs[qi]:
+        hits[b, qi] = np.uint8(1)
+    if k1 and _max64(t1) >= cutoffs[qi + 1]:
+        hits[b, qi + 1] = np.uint8(1)
+    if k2 and _max64(t2) >= cutoffs[qi + 2]:
+        hits[b, qi + 2] = np.uint8(1)
+    if k3 and _max64(t3) >= cutoffs[qi + 3]:
+        hits[b, qi + 3] = np.uint8(1)
 
 
 @njit(cache=True, fastmath={"contract"})
 def _tile_single_q(packed, b, q_scaled, qi, t0, cutoffs, hits):
-    _score_block_into(packed, b, q_scaled[qi], t0)
+    dim = q_scaled.shape[1]
+    stop = dim // 4 * 4
+    for lane in range(PACKED_ROWS):
+        t0[lane] = np.float32(0.0)
+    for d in range(0, stop, 4):
+        q0, q1 = q_scaled[qi, d], q_scaled[qi, d + 1]
+        q2, q3 = q_scaled[qi, d + 2], q_scaled[qi, d + 3]
+        for lane in range(PACKED_ROWS):
+            first = packed[b, d, lane] * q0 + packed[b, d + 1, lane] * q1
+            second = packed[b, d + 2, lane] * q2 + packed[b, d + 3, lane] * q3
+            t0[lane] += first + second
+    for d in range(stop, dim):
+        qv = q_scaled[qi, d]
+        for lane in range(PACKED_ROWS):
+            t0[lane] += packed[b, d, lane] * qv
     if _max64(t0) >= cutoffs[qi]:
-        hits[qi, b] = np.uint8(1)
+        hits[b, qi] = np.uint8(1)
 
 
 @njit(cache=True, fastmath={"contract"})
-def _tile_block_4q(packed, b, keep, q_scaled, cutoffs, hits, t0, t1, t2, t3):
+def _tile_block_4q(packed, b, keep_bn, q_scaled, cutoffs, hits_bn, t0, t1, t2, t3):
     nq = len(q_scaled)
     q_stop = nq // 4 * 4
     for qi in range(0, q_stop, 4):
-        k0, k1, k2, k3 = keep[qi, b], keep[qi + 1, b], keep[qi + 2, b], keep[qi + 3, b]
-        if (k0 | k1 | k2 | k3) == 0:
+        k0, k1 = keep_bn[b, qi], keep_bn[b, qi + 1]
+        k2, k3 = keep_bn[b, qi + 2], keep_bn[b, qi + 3]
+        cnt = int(k0) + int(k1) + int(k2) + int(k3)
+        if cnt == 0:
             continue
-        if (k0 & k1 & k2 & k3) != 0:
-            _tile_quad_4q(packed, b, q_scaled, qi, t0, t1, t2, t3, cutoffs, hits)
+        if cnt >= 2:
+            _tile_quad_4q(packed, b, q_scaled, qi, k0, k1, k2, k3, t0, t1, t2, t3, cutoffs, hits_bn)
         else:
-            for off in range(4):
-                if keep[qi + off, b] != 0:
-                    _tile_single_q(packed, b, q_scaled, qi + off, t0, cutoffs, hits)
+            q_idx = qi + (0 if k0 else (1 if k1 else (2 if k2 else 3)))
+            _tile_single_q(packed, b, q_scaled, q_idx, t0, cutoffs, hits_bn)
     for qi in range(q_stop, nq):
-        if keep[qi, b] != 0:
-            _tile_single_q(packed, b, q_scaled, qi, t0, cutoffs, hits)
+        if keep_bn[b, qi] != 0:
+            _tile_single_q(packed, b, q_scaled, qi, t0, cutoffs, hits_bn)
 
 
 @njit(cache=True, fastmath={"contract"})
-def _batch_hit_blocks_ser(packed, keep, q_scaled, cutoffs):
+def _batch_hit_blocks_ser(packed, keep_bn, q_scaled, cutoffs):
     nb = len(packed)
-    hits = np.zeros((len(q_scaled), nb), dtype=np.uint8)
+    hits_bn = np.zeros((nb, len(q_scaled)), dtype=np.uint8)
     t0 = np.empty(PACKED_ROWS, dtype=np.float32)
     t1 = np.empty(PACKED_ROWS, dtype=np.float32)
     t2 = np.empty(PACKED_ROWS, dtype=np.float32)
     t3 = np.empty(PACKED_ROWS, dtype=np.float32)
     for b in range(nb):
-        _tile_block_4q(packed, b, keep, q_scaled, cutoffs, hits, t0, t1, t2, t3)
-    return hits
+        _tile_block_4q(packed, b, keep_bn, q_scaled, cutoffs, hits_bn, t0, t1, t2, t3)
+    return hits_bn
 
 
 @njit(cache=True, fastmath={"contract"}, parallel=True)
-def _batch_hit_blocks_par(packed, keep, q_scaled, cutoffs):
+def _batch_hit_blocks_par(packed, keep_bn, q_scaled, cutoffs):
     nb = len(packed)
-    hits = np.zeros((len(q_scaled), nb), dtype=np.uint8)
+    hits_bn = np.zeros((nb, len(q_scaled)), dtype=np.uint8)
     for b in prange(nb):
         t0 = np.empty(PACKED_ROWS, dtype=np.float32)
         t1 = np.empty(PACKED_ROWS, dtype=np.float32)
         t2 = np.empty(PACKED_ROWS, dtype=np.float32)
         t3 = np.empty(PACKED_ROWS, dtype=np.float32)
-        _tile_block_4q(packed, b, keep, q_scaled, cutoffs, hits, t0, t1, t2, t3)
-    return hits
+        _tile_block_4q(packed, b, keep_bn, q_scaled, cutoffs, hits_bn, t0, t1, t2, t3)
+    return hits_bn
 
 
 @njit(cache=True, parallel=True)
@@ -903,8 +919,11 @@ class IVFIndex:
     def _search_batch_exact(self, keys, rows, norms, q64s, q_norms, q_units, q_scaled, margins, k, budget):
         nq = len(q64s)
         nb = len(self.packed)
+        dim = q_scaled.shape[1]
         eff_budget = max(_MIN_BATCH_BUDGET, budget)
-        tile = min(nq, max(8, (eff_budget // max(1, nb * 2)) // 4 * 4))
+        mem_cap = eff_budget // max(1, nb * 2)
+        cache_cap = _QUERY_TILE_BYTES // max(1, dim * 4)
+        tile = min(nq, max(8, (min(mem_cap, cache_cap) // 4) * 4))
         results = []
         seed_fn = _seed_batch_masks_par if parallel_enabled(nq, 2) else _seed_batch_masks_ser
         hit_fn = _batch_hit_blocks_par if parallel_enabled(nb, _PAR_BATCH_BLOCKS) else _batch_hit_blocks_ser
@@ -916,7 +935,9 @@ class IVFIndex:
                 self.block_bounds, rows, norms, q64s[start:stop], q_norms[start:stop],
                 q_units[start:stop], q_scaled[start:stop], margins[start:stop], k,
             )
-            hits = hit_fn(self.packed, keep, q_scaled[start:stop], cutoffs)
+            keep_bn = np.ascontiguousarray(keep.T)
+            hits_bn = hit_fn(self.packed, keep_bn, q_scaled[start:stop], cutoffs)
+            hits = np.ascontiguousarray(hits_bn.T)
             out_pos, out_scores, out_cnt = ref_fn(
                 self.packed, self.block_pos, self.block_len, hits, rows, norms,
                 q64s[start:stop], q_norms[start:stop], q_scaled[start:stop], cutoffs, k,
