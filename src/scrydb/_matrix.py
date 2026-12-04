@@ -373,7 +373,9 @@ class _CosineMatrix(_VectorMatrix):
         if not valid_idx:
             return results
         if self.ivf is not None and self.safe_f32 and len(self.rows) > k and len(valid_idx) > 1:
-            batch_res = self.ivf.search_batch(self.keys, self.rows, self.norms, prepared, k, budget, nprobe=nprobe)
+            batch_res = self.ivf.search_batch(
+                self.keys, self.rows, self.norms, prepared, k, max(_MIN_WINDOW_BUDGET, budget), nprobe=nprobe
+            )
         elif self._use_batch_sgemm(len(valid_idx), k):
             batch_res = self._batch_sgemms(prepared, k, budget)
         else:

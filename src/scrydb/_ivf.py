@@ -10,6 +10,7 @@ from ._numba import PACKED_ROWS, cosine_similarities, parallel_enabled
 
 IVF_MIN_DOCS = 4096
 _F32_EPS = float(np.finfo(np.float32).eps)
+_MIN_BATCH_BUDGET = 16 * 1024 * 1024
 _PAR_IVF_BLOCKS = 256
 _PAR_SELECTED_BLOCKS = 128
 _PAR_BATCH_BLOCKS = 64
@@ -902,7 +903,8 @@ class IVFIndex:
     def _search_batch_exact(self, keys, rows, norms, q64s, q_norms, q_units, q_scaled, margins, k, budget):
         nq = len(q64s)
         nb = len(self.packed)
-        tile = min(nq, max(8, budget // max(1, nb * 4)))
+        eff_budget = max(_MIN_BATCH_BUDGET, budget)
+        tile = min(nq, max(8, (eff_budget // max(1, nb * 2)) // 4 * 4))
         results = []
         seed_fn = _seed_batch_masks_par if parallel_enabled(nq, 2) else _seed_batch_masks_ser
         hit_fn = _batch_hit_blocks_par if parallel_enabled(nb, _PAR_BATCH_BLOCKS) else _batch_hit_blocks_ser
