@@ -15,6 +15,7 @@ from ..search.precision import PRECISIONS
 from . import vectors as vector_storage
 from .sqlite import (
     bump_lexical_version,
+    record_vector_changes,
     rowids_for_ids,
     savepoint,
     store_query_text_field,
@@ -183,21 +184,29 @@ def _flush_vector_embeddings(
     precisions: "list[str]",
 ) -> None:
     """Replace all stored precisions for the affected payload row IDs."""
+    deleted_any = False
     if existing_rowids:
         delete_rows = [(rowid,) for rowid in existing_rowids]
         for precision in PRECISIONS:
             target_table = f"vec_{table}_{precision}"
             if table_exists(conn, target_table):
                 conn.executemany(f"DELETE FROM {target_table} WHERE rowid = ?", delete_rows)
-    if not embedding_batch:
-        return
-    dim, matrix = vector_storage.batch_matrix(embedding_batch)
-    ordered_rowids = [id_rowids[item_id] for item_id, _ in embedding_batch]
-    for precision in precisions:
-        target_table = f"vec_{table}_{precision}"
-        vector_storage.ensure_vector_table(conn, target_table, precision, dim)
-        blobs = vector_storage.encode_batch(matrix, precision)
-        conn.executemany(f"INSERT INTO {target_table}(rowid,embedding) VALUES (?,?)", list(zip(ordered_rowids, blobs)))
+                deleted_any = True
+    ordered_rowids: list[int] = []
+    if embedding_batch:
+        dim, matrix = vector_storage.batch_matrix(embedding_batch)
+        ordered_rowids = [id_rowids[item_id] for item_id, _ in embedding_batch]
+        for precision in precisions:
+            target_table = f"vec_{table}_{precision}"
+            vector_storage.ensure_vector_table(conn, target_table, precision, dim)
+            blobs = vector_storage.encode_batch(matrix, precision)
+            conn.executemany(f"INSERT INTO {target_table}(rowid,embedding) VALUES (?,?)", list(zip(ordered_rowids, blobs)))
+    if table == "documents":
+        affected = list(ordered_rowids)
+        if deleted_any:
+            affected.extend(existing_rowids)
+        if affected:
+            record_vector_changes(conn, affected)
 
 
 def optimize_fts(conn: sqlite3.Connection, lexical_store, decode_payload) -> None:
@@ -208,7 +217,7 @@ def optimize_fts(conn: sqlite3.Connection, lexical_store, decode_payload) -> Non
 def update_metadata(
     conn: sqlite3.Connection,
     documents: Mapping,
-    live_cache: vector_storage.LiveCache,
+    vector_store,
     updates: Mapping,
     *,
     id_field: str = "id",
@@ -231,4 +240,4 @@ def update_metadata(
                 "UPDATE documents SET payload=? WHERE id=?",
                 (json.dumps(payload, ensure_ascii=False), doc_id),
             )
-    live_cache.ignored_changes += total_changes(conn) - changes_before
+    vector_store.ignored_changes += total_changes(conn) - changes_before

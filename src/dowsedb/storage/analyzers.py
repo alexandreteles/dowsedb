@@ -231,7 +231,7 @@ def resolve_lexical_config(
         if readonly:
             if saved is not None and saved != config:
                 raise ValueError(
-                    "Snapshot lexical configuration does not match the requested language/tokenizer options"
+                    "Read-only index lexical configuration does not match the requested language/tokenizer options"
                 )
             return config, custom_tok
         if saved != config:

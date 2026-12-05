@@ -3,14 +3,37 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import closing, contextmanager
+import uuid
+from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
 
 from . import vectors
 
-SNAPSHOT_ID = 0x44575345  # DWSE
 BACKENDS = ("sqlite", "libsql")
+_LOG_BATCH_LIMIT = 2048
+_LOG_WINDOW_VERSIONS = 512
+
+
+def is_memory_db(db_path: "str | Path | None") -> bool:
+    """Return True when *db_path* refers to an in-memory SQLite database."""
+    if db_path is None:
+        return False
+    raw = str(db_path)
+    return raw == ":memory:" or raw.startswith("file::memory:")
+
+
+def sidecar_root(db_path: "str | Path | None", cache_dir: "str | Path | None" = None) -> "Path | None":
+    """Return the unified rebuildable sidecar directory (``<db>.dowse`` or *cache_dir*), or ``None``."""
+    if is_memory_db(db_path):
+        if cache_dir is not None:
+            raise ValueError("cache_dir cannot be used with an in-memory database")
+        return None
+    if cache_dir is not None:
+        return Path(cache_dir).resolve()
+    if db_path is None or not str(db_path):
+        return None
+    return Path(f"{db_path}.dowse").resolve()
 
 
 def connect(
@@ -23,7 +46,7 @@ def connect(
     """Open a SQLite or opt-in libSQL database connection."""
     if backend == "sqlite":
         if readonly:
-            uri = Path(db_path).as_uri() + "?mode=ro&immutable=1"
+            uri = Path(db_path).resolve().as_uri() + "?mode=ro"
             return sqlite3.connect(uri, uri=True, **connect_kwargs)
         return sqlite3.connect(db_path, **connect_kwargs)
     if backend == "libsql":
@@ -34,7 +57,7 @@ def connect(
                 "The 'libsql' backend requires the optional libsql package. "
                 "Install it with: pip install 'dowsedb[libsql]'"
             ) from exc
-        target = Path(db_path).as_uri() + "?mode=ro&immutable=1" if readonly else str(db_path)
+        target = Path(db_path).resolve().as_uri() + "?mode=ro" if readonly else str(db_path)
         return libsql.connect(target, **connect_kwargs)
     raise ValueError(f"Unknown backend {backend!r}; expected one of {BACKENDS}")
 
@@ -62,16 +85,6 @@ def connection_stamp(conn) -> tuple[int, int]:
     return conn.execute(
         "SELECT (SELECT data_version FROM pragma_data_version), total_changes()"
     ).fetchone()
-
-
-def backup_database(conn, destination: Path) -> None:
-    """Write a consistent copy of *conn* to *destination*."""
-    backup_fn = getattr(conn, "backup", None)
-    if backup_fn is not None:
-        with closing(sqlite3.connect(destination)) as copy:
-            backup_fn(copy)
-    else:
-        conn.execute("VACUUM INTO ?", (str(destination),))
 
 
 def iter_cursor(cursor, batch_size: int = 1000):
@@ -146,15 +159,8 @@ def table_exists(conn: sqlite3.Connection, name: str) -> bool:
     ).fetchone() is not None
 
 
-def is_snapshot(conn: sqlite3.Connection) -> bool:
-    application_id, = conn.execute("PRAGMA application_id").fetchone()
-    return application_id == SNAPSHOT_ID
-
-
 def create_tables(conn: sqlite3.Connection) -> None:
-    """Initialize core documents, queries, lexical version metadata, and vector metadata tables."""
-    if is_snapshot(conn):
-        raise ValueError("Open this read-only generation with Snapshot.open(directory)")
+    """Initialize core documents, queries, version metadata, vector log, and vector metadata tables."""
     conn.execute(
         "CREATE TABLE IF NOT EXISTS documents "
         "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
@@ -169,7 +175,14 @@ def create_tables(conn: sqlite3.Connection) -> None:
         "text_field TEXT NOT NULL DEFAULT 'text')"
     )
     conn.execute("CREATE TABLE IF NOT EXISTS dowse_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('index_id', ?)", (uuid.uuid4().hex,))
     conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('lexical_version', '0')")
+    conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('vector_version', '0')")
+    conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('vector_log_floor', '0')")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS dowse_vector_log "
+        "(version INTEGER NOT NULL, rowid INTEGER NOT NULL, PRIMARY KEY (version, rowid))"
+    )
     vectors.metadata(conn)
     conn.commit()
 
@@ -194,19 +207,87 @@ def _has_lang_field_column(conn) -> bool:
     return any(row[1] == "lang_field" for row in conn.execute("PRAGMA table_info(documents)").fetchall())
 
 
+def _meta_int(conn, key: str, default: int = 0) -> int:
+    if not table_exists(conn, "dowse_meta"):
+        return default
+    row = conn.execute("SELECT value FROM dowse_meta WHERE key = ?", (key,)).fetchone()
+    return int(row[0]) if row is not None else default
+
+
+def _set_meta(conn, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO dowse_meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def index_id(conn) -> str:
+    if not table_exists(conn, "dowse_meta"):
+        return ""
+    row = conn.execute("SELECT value FROM dowse_meta WHERE key = 'index_id'").fetchone()
+    return row[0] if row is not None else ""
+
+
 def lexical_version(conn) -> int:
-    row = conn.execute("SELECT value FROM dowse_meta WHERE key = 'lexical_version'").fetchone()
-    return int(row[0]) if row is not None else 0
+    return _meta_int(conn, "lexical_version", 0)
 
 
 def bump_lexical_version(conn) -> int:
     next_version = lexical_version(conn) + 1
-    conn.execute(
-        "INSERT INTO dowse_meta (key, value) VALUES ('lexical_version', ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (str(next_version),),
-    )
+    _set_meta(conn, "lexical_version", str(next_version))
     return next_version
+
+
+def vector_version(conn) -> int:
+    return _meta_int(conn, "vector_version", 0)
+
+
+def vector_log_floor(conn) -> int:
+    return _meta_int(conn, "vector_log_floor", 0)
+
+
+def record_vector_changes(conn, rowids) -> int:
+    """Bump ``vector_version`` and log affected document rowids inside the active transaction."""
+    next_version = vector_version(conn) + 1
+    _set_meta(conn, "vector_version", str(next_version))
+    unique_rowids = list(dict.fromkeys(int(rowid) for rowid in rowids))
+    if len(unique_rowids) > _LOG_BATCH_LIMIT:
+        conn.execute("DELETE FROM dowse_vector_log WHERE version < ?", (next_version,))
+        conn.execute("INSERT OR REPLACE INTO dowse_vector_log (version, rowid) VALUES (?, -1)", (next_version,))
+        _set_meta(conn, "vector_log_floor", str(next_version))
+        return next_version
+    conn.executemany(
+        "INSERT OR IGNORE INTO dowse_vector_log (version, rowid) VALUES (?, ?)",
+        [(next_version, rowid) for rowid in unique_rowids],
+    )
+    if next_version > _LOG_WINDOW_VERSIONS and next_version % 64 == 0:
+        cutoff = next_version - _LOG_WINDOW_VERSIONS
+        conn.execute("DELETE FROM dowse_vector_log WHERE version <= ?", (cutoff,))
+        _set_meta(conn, "vector_log_floor", str(max(vector_log_floor(conn), cutoff)))
+    return next_version
+
+
+def vector_delta_rowids(conn, base_version: int, current_version: int, max_rows: int) -> "list[int] | None":
+    """Return distinct modified rowids in ``(base_version, current_version]``, or ``None`` if rebuild needed."""
+    if base_version == current_version:
+        return []
+    if base_version > current_version or not table_exists(conn, "dowse_vector_log"):
+        return None
+    if base_version < vector_log_floor(conn):
+        return None
+    rows = conn.execute(
+        "SELECT DISTINCT rowid FROM dowse_vector_log WHERE version > ? AND version <= ? LIMIT ?",
+        (base_version, current_version, max_rows + 2),
+    ).fetchall()
+    if len(rows) > max_rows:
+        return None
+    result: list[int] = []
+    for (rowid,) in rows:
+        if rowid < 0:
+            return None
+        result.append(int(rowid))
+    return result
 
 
 def iter_document_texts(conn, decode_payload):

@@ -6,7 +6,7 @@ import unicodedata
 import pytest
 import tantivy
 
-from dowsedb import Index, Snapshot
+from dowsedb import Index
 from dowsedb.cli import main as cli_main
 
 
@@ -77,7 +77,7 @@ def test_multilingual_default_diacritics_ligatures_nfd_and_scripts(tmp_path):
         assert "<b>प्राकृतिक</b>" in hi_hl.highlight
 
 
-def test_per_document_languages_single_language_persistence_and_snapshot(tmp_path):
+def test_per_document_languages_single_language_persistence_and_readonly(tmp_path):
     db_path = tmp_path / "library.db"
     docs = [
         {"id": "en1", "text": "Running studies on neural networks", "language": "en-US"},
@@ -101,21 +101,18 @@ def test_per_document_languages_single_language_persistence_and_snapshot(tmp_pat
         assert "<b>studies</b>" in idx.highlight("study")[0].highlight
         assert "<b>Forschungen</b>" in idx.highlight("Forschung")[0].highlight
 
-        snap_dir = tmp_path / "snap"
-        Snapshot.build(idx, snap_dir)
+    # Read-only open auto-loads saved languages config and registers all stemmers.
+    with Index.open(db_path, readonly=True) as reader:
+        assert [r.id for r in reader.search("Forschung")] == ["de1"]
+        assert [r.id for r in reader.search("study")] == ["en1"]
+        assert [r.id for r in reader.search("自然言語")] == ["ja1"]
 
     # Reopening without repeating languages= loads saved config; deleting sidecar rebuilds with lang_field.
-    shutil.rmtree(tmp_path / "library.db.tantivy")
+    shutil.rmtree(tmp_path / "library.db.dowse")
     with Index.open(db_path) as idx:
         assert [r.id for r in idx.search("Forschung")] == ["de1"]
         assert [r.id for r in idx.search("study")] == ["en1"]
         assert [r.id for r in idx.search("computacao")] == ["pt1"]
-
-    # Snapshot auto-loads saved languages config and registers all stemmers.
-    with Snapshot.open(snap_dir) as reader:
-        assert [r.id for r in reader.search("Forschung")] == ["de1"]
-        assert [r.id for r in reader.search("study")] == ["en1"]
-        assert [r.id for r in reader.search("自然言語")] == ["ja1"]
 
     # Switching an existing DB to a single language auto-rebuilds the sidecar.
     with Index.open(db_path, language="english") as idx:
@@ -152,12 +149,10 @@ def test_custom_text_analyzer_and_python_callable_tokenizer(tmp_path):
         idx.index_documents([{"id": "d1", "text": "Quantenmechanik Einführung"}])
         assert [r.id for r in idx.search("mechanik")] == ["d1"]
         assert [r.id for r in idx.search("quanten")] == ["d1"]
-        snap_rust = tmp_path / "snap_rust"
-        Snapshot.build(idx, snap_rust)
 
     with pytest.raises(ValueError, match="custom tokenizer"):
-        Snapshot.open(snap_rust)
-    with Snapshot.open(snap_rust, tokenizer=compound_analyzer) as reader:
+        Index.open(db_rust, readonly=True)
+    with Index.open(db_rust, readonly=True, tokenizer=compound_analyzer) as reader:
         assert [r.id for r in reader.search("mechanik")] == ["d1"]
 
     # 2. Python callable tokenizer (PreTokenizedString path)
@@ -177,14 +172,12 @@ def test_custom_text_analyzer_and_python_callable_tokenizer(tmp_path):
         assert "<b>Cas9</b>" in hl.highlight
         snip = idx.snippet("genome", max_tokens=4)[0]
         assert "<b>genome</b>" in snip.snippet
-        snap_py = tmp_path / "snap_py"
-        Snapshot.build(idx, snap_py)
 
     with pytest.raises(ValueError, match="custom tokenizer"):
         Index.open(db_py)
     with Index.open(db_py, tokenizer=simple_segmenter) as idx:
         assert [r.id for r in idx.search("cas9")] == ["p1"]
-    with Snapshot.open(snap_py, tokenizer=simple_segmenter) as reader:
+    with Index.open(db_py, readonly=True, tokenizer=simple_segmenter) as reader:
         assert [r.id for r in reader.search("cas9")] == ["p1"]
     # Explicitly switching to built-in multilingual rebuilds cleanly.
     with Index.open(db_py, language="multilingual") as idx:
@@ -202,7 +195,7 @@ def test_custom_text_analyzer_and_python_callable_tokenizer(tmp_path):
         assert "<b>café</b>" in idx.highlight("cafe")[0].highlight
 
 
-def test_fuzzy_and_prefix_across_search_batch_hybrid_snapshot_and_cli(tmp_path, capsys):
+def test_fuzzy_and_prefix_across_search_batch_hybrid_readonly_and_cli(tmp_path, capsys):
     db_path = tmp_path / "fuzzy.db"
     docs = [
         {"id": "de", "text": "Schrödinger über Quantenmechanik von Müller", "emb": [1.0, 0.0, 0.0, 0.0]},
@@ -249,14 +242,11 @@ def test_fuzzy_and_prefix_across_search_batch_hybrid_snapshot_and_cli(tmp_path, 
         with pytest.raises(ValueError, match="prefix"):
             idx.search("quant", top_k=0, prefix=1)  # type: ignore[arg-type]
 
-        snap_dir = tmp_path / "fuzzy_snap"
-        Snapshot.build(idx, snap_dir)
-
-    with Snapshot.open(snap_dir) as reader:
+    with Index.open(db_path, readonly=True) as reader:
         assert [r.id for r in reader.search("Schroedinger", fuzzy=True)] == ["de"]
         assert {r.id for r in reader.search("quant", prefix=True)} == {"de", "en"}
 
-    # CLI wiring: --languages, --lang-field, --fuzzy, --prefix
+    # CLI wiring: --languages, --lang-field, --fuzzy, --prefix, --cache-dir
     jsonl_path = tmp_path / "cli_docs.jsonl"
     jsonl_path.write_text(
         "\n".join(json.dumps(row, ensure_ascii=False) for row in [
@@ -266,15 +256,18 @@ def test_fuzzy_and_prefix_across_search_batch_hybrid_snapshot_and_cli(tmp_path, 
         encoding="utf-8",
     )
     cli_db = tmp_path / "cli.db"
+    cli_cache = tmp_path / "cli_cache"
     assert cli_main([
-        "index", "--db", str(cli_db), "--languages", "en,de", "--lang-field", "language",
-        "--documents", str(jsonl_path),
+        "index", "--db", str(cli_db), "--cache-dir", str(cli_cache), "--languages", "en,de",
+        "--lang-field", "language", "--documents", str(jsonl_path),
     ]) == 0
+    assert (cli_cache / "tantivy").is_dir()
+    assert not (tmp_path / "cli.db.dowse").exists()
     capsys.readouterr()
-    assert cli_main(["search", "--db", str(cli_db), "Forschung"]) == 0
+    assert cli_main(["search", "--db", str(cli_db), "--cache-dir", str(cli_cache), "Forschung"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert [row["id"] for row in out] == ["c1"]
-    assert cli_main(["search", "--db", str(cli_db), "--fuzzy", "1", "--prefix", "netwrok"]) == 0
+    assert cli_main(["search", "--db", str(cli_db), "--cache-dir", str(cli_cache), "--fuzzy", "1", "--prefix", "netwrok"]) == 0
     out2 = json.loads(capsys.readouterr().out)
     assert [row["id"] for row in out2] == ["c2"]
 

@@ -3,7 +3,7 @@
     <h1 align="center">dowsedb</h1>
 </p>
 
-``dowsedb``'s purpose is making lexical, dense, and hybrid search fast with low hardware requirements. Documents, queries, and vector embeddings are stored in [SQLite](https://sqlite.org/) (or opt-in `libsql`), paired with a local [Tantivy](https://github.com/quickwit-oss/tantivy) full-text index sidecar.
+``dowsedb``'s purpose is making lexical, dense, and hybrid search fast with low hardware requirements. Documents, queries, and vector embeddings are stored in [SQLite](https://sqlite.org/) (or opt-in `libsql`) as the single source of truth, paired with a unified rebuildable local cache directory (`<db>.dowse/` or `cache_dir=`) holding the [Tantivy](https://github.com/quickwit-oss/tantivy) full-text index and memmapped `.npy`/IVF vector files.
 
 - Lexical search uses [Tantivy](https://github.com/quickwit-oss/tantivy) BM25 with a multilingual analyzer by default (Unicode, diacritic/ligature folding, CJK/Indic scripts), opt-in Snowball stemming (single-language or per-document), custom tokenizer hooks, fuzzy/prefix search, snippets, and highlighting (no SQLite FTS5 shadow tables).
 - Semantic search can use binary Hamming distance or int4, int8, int16 (default high-precision storage), or float32 cosine similarity. Use `rerank=True` (shorthand for `"int16"`) to score first-stage candidates with higher precision.
@@ -12,7 +12,7 @@
 The library is compatible with [Sentence Transformers](https://www.sbert.net/index.html). However, it is also possible to store precomputed embeddings for both queries and documents.
 
 > [!NOTE]
-> `dowsedb` started as a fork of [`scrydb`](https://github.com/breuert/scrydb) ([arXiv:2608.24060](https://arxiv.org/abs/2608.24060)) and has since diverged with a rewritten core engine (Tantivy multilingual lexical search, Numba SIMD/IVF vector search, multi-precision quantization, read-only snapshots, and opt-in `libsql`).
+> `dowsedb` started as a fork of [`scrydb`](https://github.com/breuert/scrydb) ([arXiv:2608.24060](https://arxiv.org/abs/2608.24060)) and has since diverged with a rewritten core engine (Tantivy multilingual lexical search, Numba SIMD/IVF memmapped vector sidecars with live delta overlays, multi-precision quantization, and opt-in `libsql`).
 
 ## Usage examples
 
@@ -60,9 +60,10 @@ Pass `include_documents=False` to `batch_search()` when you only need IDs and
 scores for a TREC run.
 
 Use `idx.update_metadata({"d1": {"reviewed": True}})` to update document
-metadata. If you used custom field names for indexing, pass the same
-`id_field`, `text_field`, and `embedding_field`. After many edits to document
-text, run `dowsedb optimize --db idx.db`.
+metadata without rebuilding lexical or vector indexes. If you used custom field
+names for indexing, pass the same `id_field`, `text_field`, and `embedding_field`.
+After many edits, run `idx.optimize()` (or `dowsedb optimize --db idx.db`) to
+compact Tantivy segments and memmapped vector/IVF sidecars.
 
 For high-throughput live writes:
 - Tantivy commits and reader reloads are deferred automatically until the next
@@ -110,7 +111,7 @@ and CJK/Southeast Asian/Indic script support.
 - **Per-document multilingual stemming** (ideal for mixed-language libraries):
   pass `languages=("en", "de", "fr", "pt")` (or `languages="all"`) on
   `Index.open()` and `lang_field="language"` on `index_documents()`. Settings are
-  persisted in SQLite and reloaded automatically on reopen and in `Snapshot.open()`.
+  persisted in SQLite and reloaded automatically on reopen (including `readonly=True`).
 - **Custom tokenizers**: pass a `tantivy.TextAnalyzer` or any Python callable
   `fn(text) -> tokens` via `tokenizer=...`.
 - **Fuzzy & prefix search**: pass `fuzzy=True` (or `1` / `2` edit distance) and/or
@@ -125,25 +126,41 @@ with Index.open("papers.db", languages=("en", "de", "pt")) as index:
     index.search("quant", prefix=True)               # prefix / as-you-type search
 ```
 
-### Read-only snapshots
+### Sidecar cache, optimization, and concurrent read-only handles
 
-Workers can search one snapshot while you update the live index. Build
-each snapshot in a new directory. Open the new directory in each worker
-when you want it to see the latest changes.
+Only the SQLite database file (`idx.db`) needs to be synced or backed up.
+Derived search files live in a single rebuildable local folder (`<db>.dowse/`
+by default, or anywhere you choose via `cache_dir=` / `--cache-dir` /
+`DOWSEDB_CACHE_DIR` — handy when `idx.db` sits in a cloud-synced folder):
+
+- `<cache>/tantivy/` — Tantivy full-text index.
+- `<cache>/vectors/` — versioned memmapped `.npy` arrays, packed int8 SIMD blocks,
+  and spherical e-means IVF clusters (automatically built for `int16`/`float`
+  when the index has `>= 4,096` documents).
+
+Live edits stay interactive: small upserts are served via an in-memory delta
+overlay on top of the memmapped base/IVF index without stalling for an IVF
+rebuild, and auto-compact once the delta grows large (or whenever you call
+`index.optimize()` in a background task). Deleting the cache folder is always
+safe — both Tantivy and vector files rebuild automatically from `idx.db`.
+
+For concurrent search alongside live upserts, open the writer with `wal=True`
+and concurrent reader handles with `readonly=True`:
 
 ```python
-from dowsedb import Index, Snapshot
+from dowsedb import Index
 
-with Index.open("idx.db") as index:
-    Snapshot.build(index, "snapshot-001")
+with Index.open("papers.db", wal=True, cache_dir="/tmp/papers-cache") as writer:
+    writer.index_documents(papers)
+    writer.optimize()  # compact Tantivy segments + vector/IVF sidecar
 
-with Snapshot.open("snapshot-001") as reader:
-    hits = reader.search("lung development")
+with Index.open("papers.db", readonly=True, cache_dir="/tmp/papers-cache") as reader:
+    hits = reader.search("lung development", mode="hybrid", rerank=True)
 ```
 
-For faster approximate `precision="int16"` (or `precision="float"`) search on large snapshots, pass
-`nprobe` (for example `nprobe=64`) to `search()` or `batch_search()`; omit it
-for exact search.
+For faster approximate `precision="int16"` (or `precision="float"`) search on
+large indexes (`>= 4,096` docs), pass `nprobe` (for example `nprobe=64`) to
+`search()` or `batch_search()`; omit it for exact search.
 
 ### Optional libSQL / Turso backend
 

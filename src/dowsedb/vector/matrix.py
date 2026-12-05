@@ -214,7 +214,7 @@ class _CosineMatrix(_VectorMatrix):
     _PREFIX = ""
     _TABLE = ""
     _DTYPE = np.float32
-    _PACK_SNAPSHOT = False
+    _PACK_SIDECAR = False
 
     def __init__(self, keys, rows, norms, packed=None, ivf=None):
         super().__init__(keys, rows)
@@ -281,7 +281,7 @@ class _CosineMatrix(_VectorMatrix):
                 norms[start:stop] = cls._compute_norms(chunk)
                 start = stop
         packed, ivf = None, None
-        if directory is not None and cls._PACK_SNAPSHOT:
+        if directory is not None and cls._PACK_SIDECAR:
             packed, ivf = _pack_cosine(
                 rows, norms, directory, max(_MIN_WINDOW_BUDGET, workspace(conn)), cls._PREFIX
             )
@@ -293,7 +293,7 @@ class _CosineMatrix(_VectorMatrix):
         rows = _open_array(directory / f"{cls._PREFIX}.npy")
         norms = _open_array(directory / f"{cls._PREFIX}-norms.npy")
         packed, ivf = None, None
-        if cls._PACK_SNAPSHOT:
+        if cls._PACK_SIDECAR:
             ivf = IVFIndex.open(directory, _open_array, prefix=cls._PREFIX)
             if ivf is None:
                 scales_path = directory / f"{cls._PREFIX}-scales.npy"
@@ -479,14 +479,14 @@ class Int16Matrix(_CosineMatrix):
     _PREFIX = "int16"
     _TABLE = "vec_documents_int16"
     _DTYPE = np.int16
-    _PACK_SNAPSHOT = True
+    _PACK_SIDECAR = True
 
 
 class FloatMatrix(_CosineMatrix):
     _PREFIX = "float"
     _TABLE = "vec_documents_float"
     _DTYPE = np.float32
-    _PACK_SNAPSHOT = True
+    _PACK_SIDECAR = True
 
 
 MATRIX_CLASSES = {

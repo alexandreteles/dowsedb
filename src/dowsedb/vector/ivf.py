@@ -1,4 +1,4 @@
-"""High-level IVFIndex orchestration over clustered 8-bit packed float snapshots."""
+"""High-level IVFIndex orchestration over clustered 8-bit packed float vector sidecars."""
 from __future__ import annotations
 
 import numpy as np

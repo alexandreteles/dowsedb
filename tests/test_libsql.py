@@ -5,7 +5,7 @@ import sys
 import numpy as np
 import pytest
 
-from dowsedb import Index, Snapshot, cli
+from dowsedb import Index, cli
 
 DIM = 16
 
@@ -78,10 +78,10 @@ def test_sync_requires_syncable_connection_and_clears_cache():
         with Index.open(conn=proxy) as idx:
             idx.index_documents([{"id": "d0", "text": "hello", "emb": _vec(0)}])
             idx.search("", query_embedding=_vec(0), mode="semantic", precision="int16")
-            assert "int16" in idx._live_cache._entries
+            assert "int16" in idx._vectors._entries
             idx.sync()
             assert proxy.synced == 1
-            assert idx._live_cache._entries == {}
+            assert idx._vectors._entries == {}
     finally:
         raw.close()
 
@@ -136,38 +136,39 @@ def test_libsql_end_to_end_and_sqlite_parity(tmp_path):
         finally:
             idx.conn.rollback()
 
-        # External commit on a second libsql connection invalidates LiveCache via PRAGMA data_version.
+        # External commit on a second libsql connection invalidates VectorStore via PRAGMA data_version.
         with Index.open(lib_path, backend="libsql") as writer:
             writer.index_documents([{"id": "d_new", "text": "unique zebra", "emb": _vec(99)}])
         hits = idx.search("", query_embedding=_vec(99), mode="semantic", precision="int16", top_k=1)
         assert hits[0].id == "d_new"
 
 
-def test_libsql_snapshot_cross_backend_and_readonly(tmp_path):
+def test_libsql_readonly_cross_backend_and_optimize(tmp_path):
     pytest.importorskip("libsql")
 
     docs = _sample_docs()
     db_path = tmp_path / "lib.db"
-    snap_dir = tmp_path / "snap"
 
     with Index.open(db_path, backend="libsql") as idx:
         idx.index_documents(docs)
+        idx.optimize()
         expected = idx.search("cats dogs", query_embedding=docs[0]["emb"], mode="hybrid", rerank=True)
-        Snapshot.build(idx, snap_dir)
 
     for backend in ("libsql", "sqlite"):
-        with Snapshot.open(snap_dir, backend=backend) as snap:
-            assert snap.search("cats dogs", query_embedding=docs[0]["emb"], mode="hybrid", rerank=True) == expected
+        with Index.open(db_path, backend=backend, readonly=True) as reader:
+            assert reader.search("cats dogs", query_embedding=docs[0]["emb"], mode="hybrid", rerank=True) == expected
             with pytest.raises(sqlite3.OperationalError):
-                snap.update_metadata({"d0": {"tag": "x"}})
+                reader.update_metadata({"d0": {"tag": "x"}})
             with pytest.raises(sqlite3.OperationalError):
-                snap.index_documents([docs[0]])
+                reader.index_documents([docs[0]])
             with pytest.raises(sqlite3.OperationalError):
-                snap.index_queries([{"id": "q", "text": "x"}])
+                reader.index_queries([{"id": "q", "text": "x"}])
             with pytest.raises(sqlite3.OperationalError):
-                snap.optimize_fts()
+                reader.optimize()
+            with pytest.raises(sqlite3.OperationalError):
+                reader.optimize_fts()
             with pytest.raises(NotImplementedError):
-                snap.sync()
+                reader.sync()
 
 
 def test_libsql_injected_connection_and_cli(tmp_path, capsys):

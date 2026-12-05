@@ -14,7 +14,7 @@ run -e`` is the natural way to configure a container.
 Subcommands
 -----------
     dowsedb index          -- index documents and/or queries into a database
-    dowsedb optimize        -- merge full-text index segments after bulk edits
+    dowsedb optimize        -- compact full-text segments and vector sidecars
     dowsedb search          -- run one ad-hoc query, print JSON results
     dowsedb batch-search    -- run every stored query, write a TREC run file
     dowsedb auto             -- environment-driven pipeline: index whatever
@@ -91,6 +91,7 @@ def _open_index(args: argparse.Namespace, *, attach_model: bool = True) -> Index
     index = Index.open(
         args.db,
         backend=args.backend,
+        cache_dir=args.cache_dir,
         wal=args.wal,
         warm_writer=args.warm_writer,
         lexical_threads=args.lexical_threads,
@@ -142,7 +143,7 @@ def cmd_index(args: argparse.Namespace) -> int:
 
 def cmd_optimize(args: argparse.Namespace) -> int:
     with _open_index(args, attach_model=False) as index:
-        index.optimize_fts()
+        index.optimize()
     return 0
 
 
@@ -224,6 +225,11 @@ def _add_db_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--db", default=_env("DOWSEDB_DB", "index.db"),
         help="Path to the SQLite index file (env: DOWSEDB_DB; default: %(default)s)",
+    )
+    parser.add_argument(
+        "--cache-dir", default=_env("DOWSEDB_CACHE_DIR"),
+        help="Optional override directory for rebuildable Tantivy and vector sidecars "
+             "(default: <db>.dowse; env: DOWSEDB_CACHE_DIR)",
     )
     parser.add_argument(
         "--backend", choices=["sqlite", "libsql"], default=_env("DOWSEDB_BACKEND", "sqlite"),
@@ -349,7 +355,7 @@ def _add_search_args(parser: argparse.ArgumentParser) -> None:
     nprobe_env = _env("DOWSEDB_NPROBE")
     parser.add_argument(
         "--nprobe", type=int, default=int(nprobe_env) if nprobe_env is not None else None,
-        help="Optional approximate int16/float search probes on snapshots; omit for exact search (env: DOWSEDB_NPROBE)",
+        help="Optional approximate int16/float IVF search probes on large indexes; omit for exact search (env: DOWSEDB_NPROBE)",
     )
     parser.add_argument(
         "--fuzzy", type=_fuzzy_type, default=_fuzzy_type(_env("DOWSEDB_FUZZY", "0")),
@@ -380,7 +386,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_index.add_argument("--queries", default=_env("DOWSEDB_QUERIES"), help="JSONL path (env: DOWSEDB_QUERIES)")
     p_index.set_defaults(func=cmd_index)
 
-    p_optimize = sub.add_parser("optimize", help="Merge full-text index segments after bulk edits")
+    p_optimize = sub.add_parser("optimize", help="Compact full-text segments and memmapped vector sidecars")
     _add_db_arg(p_optimize)
     p_optimize.set_defaults(func=cmd_optimize)
 

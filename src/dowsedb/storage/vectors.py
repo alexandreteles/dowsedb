@@ -1,11 +1,9 @@
-"""SQLite vector table helpers and per-connection live matrix caching."""
+"""SQLite vector table helpers and batch embedding encoders."""
 from __future__ import annotations
 
 import sqlite3
 
 import numpy as np
-
-from ..vector.matrix import MATRIX_CLASSES
 
 
 def metadata(conn) -> None:
@@ -102,29 +100,3 @@ def ensure_vector_table(conn, table: str, precision: str, dim: int) -> None:
         create(conn, table, precision, dim)
     elif dim != stored_dim:
         raise sqlite3.OperationalError(f"Dimension mismatch: expected {stored_dim}, received {dim}")
-
-
-class LiveCache:
-    """In-memory vector matrices invalidated automatically on any local or external DB commit."""
-
-    def __init__(self):
-        self._entries: dict[str, tuple[tuple[int, int], object]] = {}
-        self.ignored_changes = 0
-
-    def _stamp(self, conn) -> tuple[int, int]:
-        from .sqlite import connection_stamp
-
-        data_version, changes = connection_stamp(conn)
-        return data_version, changes - self.ignored_changes
-
-    def get(self, conn, precision: str, dim: int):
-        stamp = self._stamp(conn)
-        cached = self._entries.get(precision)
-        if cached is not None and cached[0] == stamp:
-            return cached[1]
-        matrix = MATRIX_CLASSES[precision].read(conn, dim)
-        self._entries[precision] = (stamp, matrix)
-        return matrix
-
-    def clear(self) -> None:
-        self._entries.clear()
