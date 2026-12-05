@@ -5,7 +5,7 @@ import json
 import sqlite3
 from collections.abc import Mapping
 from contextlib import nullcontext
-from itertools import islice
+from itertools import chain, islice
 from typing import Iterator
 
 import numpy as np
@@ -22,6 +22,9 @@ from .sqlite import (
     total_changes,
 )
 from .tables import index_records
+
+
+_EOF = object()
 
 
 def index_rows(
@@ -60,21 +63,36 @@ def index_rows(
     if limit is not None:
         rows = islice(rows, max(0, limit))
 
-    progress = tqdm(rows, desc=f"Indexing {table}", unit="rows", unit_scale=True, total=limit)
+    progress = tqdm(rows, desc=f"Indexing {table}", unit="rows", unit_scale=True, total=limit, delay=0.2)
     with progress:
         records = index_records(progress, id_field, text_field, embedding_field, table == "queries")
-        # Repeated IDs take their last payload, text, and vector in this batch.
-        while batch := dict(islice(records, batch_size)):
-            lexical_update = _write_batch(conn, table, batch, precisions, text_field, model, in_batch=in_batch)
+        # Repeated IDs take their last payload, text, and vector in each batch.
+        first_batch = dict(islice(records, batch_size))
+        if not first_batch:
+            return
+        peeked = next(records, _EOF)
+        if peeked is _EOF:
+            lexical_update = _write_batch(conn, table, first_batch, precisions, text_field, model, in_batch=in_batch)
             if lexical_update is not None and lexical_store is not None:
                 if in_batch and batch_lexical_queue is not None:
-                    # Wait until the enclosing Index.batch() commits SQLite before staging in Tantivy.
                     batch_lexical_queue.append(lexical_update)
                 else:
-                    existing_ids, text_batch, prev_version, new_version = lexical_update
-                    lexical_store.stage_batch(
-                        conn, decode_payload, existing_ids, text_batch, prev_version, new_version
-                    )
+                    lexical_store.stage_batch(conn, decode_payload, *lexical_update)
+            return
+
+        records = chain((peeked,), records)
+        use_bulk = table == "documents" and lexical_store is not None and not in_batch
+        stream_ctx = lexical_store.bulk_session(conn, decode_payload) if use_bulk else nullcontext()
+        with stream_ctx as feed_lexical:
+            batch = first_batch
+            while batch:
+                lexical_update = _write_batch(conn, table, batch, precisions, text_field, model, in_batch=in_batch)
+                if lexical_update is not None and lexical_store is not None:
+                    if in_batch and batch_lexical_queue is not None:
+                        batch_lexical_queue.append(lexical_update)
+                    elif feed_lexical is not None:
+                        feed_lexical(*lexical_update)
+                batch = dict(islice(records, batch_size))
 
 
 def _write_batch(

@@ -127,6 +127,33 @@ def test_deferred_flush_batch_warm_writer_wal_and_threads(tmp_path):
             assert [h.id for h in idx.search("eta", mode="lexical")] == ["d5"]
         assert idx._lexical._writer is None
 
+        # Multi-batch bulk_session absorbs pending docs, updates duplicate IDs across batches,
+        # and self-heals cleanly if a later batch fails.
+        idx.index_documents([{"id": "d6", "text": "pending theta", "emb": _vec(6)}])
+        bulk_docs = [{"id": f"b{i}", "text": f"bulkdoc {i}", "emb": _vec(i)} for i in range(12)]
+        bulk_docs.append({"id": "b0", "text": "bulkdoc updated omega", "emb": _vec(0)})
+        idx.index_documents(bulk_docs, batch_size=5)
+        assert [h.id for h in idx.search("theta", mode="lexical")] == ["d6"]
+        assert [h.id for h in idx.search("omega", mode="lexical")] == ["b0"]
+
+        # Multi-batch failure after batch 1 commits to SQLite leaves Tantivy self-healing on next read.
+        bad_stream = [
+            {"id": "ok1", "text": "survived kappa", "emb": _vec(1)},
+            {"id": "ok2", "text": "survived lambda", "emb": _vec(2)},
+            {"id": "bad3", "text": "bad", "emb": [1.0, 2.0]},
+        ]
+        with pytest.raises(sqlite3.DatabaseError):
+            idx.index_documents(bad_stream, batch_size=2)
+        assert [h.id for h in idx.search("kappa", mode="lexical")] == ["ok1"]
+
+        # Large Index.batch() (>= 256 docs) commits in one bulk Tantivy session.
+        with idx.batch():
+            idx.index_documents(
+                [{"id": f"lb{i}", "text": f"largebatch token{i}", "emb": _vec(i)} for i in range(260)],
+                batch_size=100,
+            )
+        assert [h.id for h in idx.search("token259", mode="lexical")] == ["lb259"]
+
     with pytest.raises(ValueError, match="lexical_threads"):
         Index.open(db_path, lexical_threads=0)
 

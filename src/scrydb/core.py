@@ -310,11 +310,7 @@ class Index:
             if outermost and self._batch_lexical_updates:
                 updates = list(self._batch_lexical_updates)
                 self._batch_lexical_updates.clear()
-                for existing_ids, text_batch, prev_version, new_version in updates:
-                    self._lexical.stage_batch(
-                        self.conn, self._decode_payload, existing_ids, text_batch, prev_version, new_version
-                    )
-                self._lexical.flush(self.conn, self._decode_payload)
+                self._lexical.commit_batches(self.conn, self._decode_payload, updates)
         finally:
             self._batch_depth -= 1
 

@@ -1,11 +1,15 @@
 """Lexical Tantivy/BM25 ranking, snippets, highlighting, RRF fusion, and result materialization."""
 from __future__ import annotations
 
+import re
 import sqlite3
 
 from ..models import SearchResult
-from ..storage.lexical import as_or_query, quote_term, terms
 from ..storage.sqlite import chunks
+
+# Allowlist, not a blocklist: keep only word characters so arbitrary user
+# text never triggers query parser syntax errors.
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
 
 __all__ = [
     "as_or_query",
@@ -17,6 +21,47 @@ __all__ = [
     "snippet",
     "terms",
 ]
+
+
+def terms(text: str) -> "list[str]":
+    return _WORD_RE.findall(text.lower())
+
+
+def quote_term(term: str) -> str:
+    """Turn *term* into a Tantivy double-quoted string literal."""
+    return '"' + term.replace('"', '""') + '"'
+
+
+def as_or_query(text: str) -> str:
+    """Turn arbitrary free-form text into a safe Tantivy OR query expression."""
+    extracted = terms(text)
+    if not extracted:
+        return ""
+    return " OR ".join(quote_term(term) for term in extracted)
+
+
+def _parse_query(index, query: str, *, raw: bool):
+    expr = query.strip() if raw else as_or_query(query)
+    if not expr:
+        return None
+    return index.parse_query(expr, ["text"])
+
+
+def _prepare_markup(conn: sqlite3.Connection, lexical_store, decode_payload, query: str, limit: int):
+    if limit <= 0:
+        return None
+    index = lexical_store.ensure_synced(conn, decode_payload)
+    parsed = _parse_query(index, query, raw=False)
+    if parsed is None:
+        return None
+    searcher = index.searcher()
+    if searcher.num_docs == 0:
+        return None
+    hits = searcher.search(parsed, limit).hits
+    if not hits:
+        return None
+    doc_ids = [searcher.doc(addr).get_first("id") for _, addr in hits]
+    return searcher, parsed, lexical_store.schema, doc_ids
 
 
 def _render_spans(raw_bytes: bytes, spans: "list[tuple[int, int]]", pre: str, post: str) -> str:
@@ -44,7 +89,20 @@ def lexical_rank(
     limit: int,
     raw: bool = False,
 ):
-    return lexical_store.rank(conn, decode_payload, query, limit, raw=raw)
+    if limit <= 0:
+        return []
+    index = lexical_store.ensure_synced(conn, decode_payload)
+    parsed = _parse_query(index, query, raw=raw)
+    if parsed is None:
+        return []
+    searcher = index.searcher()
+    if searcher.num_docs == 0:
+        return []
+    hits = searcher.search(parsed, limit).hits
+    ranked = [(searcher.doc(addr).get_first("id"), float(score)) for score, addr in hits]
+    # Deterministic tie-breaking by ascending external ID on equal BM25 scores.
+    ranked.sort(key=lambda item: (-item[1], item[0]))
+    return [(doc_id, {"score": score}) for doc_id, score in ranked]
 
 
 def snippet(
@@ -63,7 +121,7 @@ def snippet(
 
     from ..storage import sqlite as sqlite_store
 
-    prepared = lexical_store.prepare_markup(conn, decode_payload, query, limit)
+    prepared = _prepare_markup(conn, lexical_store, decode_payload, query, limit)
     if prepared is None:
         return []
     searcher, parsed, schema, doc_ids = prepared
@@ -106,7 +164,7 @@ def highlight(
 
     from ..storage import sqlite as sqlite_store
 
-    prepared = lexical_store.prepare_markup(conn, decode_payload, query, limit)
+    prepared = _prepare_markup(conn, lexical_store, decode_payload, query, limit)
     if prepared is None:
         return []
     searcher, parsed, schema, doc_ids = prepared
