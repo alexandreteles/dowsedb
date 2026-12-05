@@ -12,7 +12,6 @@ from .lexical import lexical_rank, materialize_results, reciprocal_rank_fusion, 
 from .precision import (
     SCORE_FIELD,
     normalize_precision,
-    normalize_rerank,
     score_value,
     supplied_query_vectors,
     validate_nprobe,
@@ -23,6 +22,7 @@ from .queries import (
     resolve_query_blob,
     resolve_query_ids,
     resolve_query_vectors,
+    resolve_rerank,
     stream_candidate_scores,
 )
 
@@ -47,7 +47,7 @@ def search_one(
 ) -> "list[SearchResult]":
     """Execute a single interactive search query against *index*."""
     text_weight = resolve_bm25_text_weight(bm25_text_weight, bm25_b, bm25_k1, stacklevel=5)
-    rerank_with = normalize_rerank(rerank)
+    rerank_with = resolve_rerank(index.conn, rerank)
     nprobe = validate_nprobe(nprobe)
     vectors = supplied_query_vectors(query_embedding, mode, rerank_with)
 
@@ -108,7 +108,7 @@ def batch_search(
 ) -> Run:
     """Execute stored queries in batch against *index* and return a :class:`Run`."""
     text_weight = resolve_bm25_text_weight(bm25_text_weight, bm25_b, bm25_k1, stacklevel=5)
-    rerank_with = normalize_rerank(rerank)
+    rerank_with = resolve_rerank(index.conn, rerank)
     nprobe = validate_nprobe(nprobe)
     if mode not in ("lexical", "semantic", "hybrid"):
         raise ValueError(f"Unknown mode {mode!r}; expected 'lexical', 'semantic', or 'hybrid'.")
@@ -199,8 +199,8 @@ def _semantic_batch(index, inputs, top_k: int, include_documents: bool, options:
     if rerank == precision:
         raise ValueError(
             f"mode='semantic' is already {precision!r}-ranked; rerank={rerank!r} would "
-            "be a no-op. Use a different precision, e.g. rerank='float' for Binary >> "
-            "Float/Cosine."
+            "be a no-op. Use a different precision, e.g. rerank='int16' for Binary >> "
+            "Int16/Cosine."
         )
     if not index._committed_read:
         run = Run()
@@ -336,8 +336,8 @@ def _semantic_rank(
     if rerank == precision:
         raise ValueError(
             f"mode='semantic' is already {precision!r}-ranked; rerank={rerank!r} would "
-            "be a no-op. Use a different precision, e.g. rerank='float' for Binary >> "
-            "Float/Cosine."
+            "be a no-op. Use a different precision, e.g. rerank='int16' for Binary >> "
+            "Int16/Cosine."
         )
     if vectors is None:
         required = {precision, rerank} if rerank else {precision}

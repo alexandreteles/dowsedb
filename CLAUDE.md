@@ -25,20 +25,20 @@ Releases are tag-driven (`v*` → PyPI via trusted publishing); the workflow har
 
 ## Architecture
 
-Core packages and modules: `src/scrydb/core.py` (`Index` public facade), `src/scrydb/models.py` (`SearchResult`, `Run`, `SentenceEmbedding`), `src/scrydb/snapshot.py` (`Snapshot` read-only mapped generations), `src/scrydb/storage/` (`sqlite.py`, `tables.py`, `vectors.py`, `indexing.py`, `migration.py`), `src/scrydb/search/` (`precision.py`, `lexical.py`, `queries.py`, `pipeline.py`), `src/scrydb/vector/` (`parallel.py`, `kernels.py`, `packed.py`, `hamming.py`, `ivf.py`, `ivf_build.py`, `ivf_search.py`, `matrix.py`), `src/scrydb/cli.py` (thin argparse wrapper), and `src/scrydb/__init__.py` (re-exports `Index`, `Run`, `SearchResult`, `SentenceEmbedding`, `Snapshot`, `MigrationRequiredError`).
+Core packages and modules: `src/scrydb/core.py` (`Index` public facade), `src/scrydb/models.py` (`SearchResult`, `Run`, `SentenceEmbedding`), `src/scrydb/snapshot.py` (`Snapshot` read-only mapped generations), `src/scrydb/storage/` (`sqlite.py`, `tables.py`, `vectors.py`, `indexing.py`, `migration.py`), `src/scrydb/search/` (`precision.py`, `lexical.py`, `queries.py`, `pipeline.py`), `src/scrydb/vector/` (`parallel.py`, `kernels.py`, `int4.py`, `packed.py`, `hamming.py`, `ivf.py`, `ivf_build.py`, `ivf_search.py`, `matrix.py`), `src/scrydb/cli.py` (thin argparse wrapper), and `src/scrydb/__init__.py` (re-exports `Index`, `Run`, `SearchResult`, `SentenceEmbedding`, `Snapshot`, `MigrationRequiredError`).
 
 ### The precision abstraction
 
-Each stored precision has a score field: `hamming_distance`, `int8_similarity`, or `cosine_similarity`.
+Each stored precision has a score field: `hamming_distance` (`binary`), `int4_similarity` (`int4`), `int8_similarity` (`int8`), or `cosine_similarity` (`int16` and `float`). By default, `index_documents()`/`index_queries()` store `binary` and `int16` (`store_int16_embeddings=True`, `store_full_embeddings=False`); `document_embeddings`/`query_embeddings` map to `int16` while `_float`/`_int16`/`_int8`/`_int4`/`_binary` select specific precisions.
 
-`precision=`/`rerank=` both normalize through `_normalize_precision`, which accepts the v0.1.x aliases `"hamming"`→`binary` and `"cosine"`→`float`; `rerank=True` is a back-compat synonym for `"float"`. Tests pin these aliases — don't drop them.
+`precision=`/`rerank=` both normalize through `normalize_precision`/`resolve_rerank`, which accept the v0.1.x aliases `"hamming"`→`binary` and `"cosine"`→`float`; `rerank=True` selects `"int16"` (falling back to `"float"` on float-only indexes). Tests pin these aliases — don't drop them.
 
 ### Schema
 
 - `documents` / `queries` — `(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL)`, the full row as JSON
 - `documents_fts` — FTS5 virtual table, `tokenize='porter'`, aligned to `documents.rowid`
 - `scry_vectors` — `(name TEXT PRIMARY KEY, dim INTEGER NOT NULL)`, recording each vector table's true dimension
-- `vec_{documents,queries}_{binary,int8,float}` — created **lazily** by `_ensure_vec_table` on first vector of that precision, because the dimension isn't known until then. A table's dim is fixed by whichever call created it.
+- `vec_{documents,queries}_{binary,int4,int8,int16,float}` — created **lazily** by `ensure_vector_table` on first vector of that precision, because the dimension isn't known until then. A table's dim is fixed by whichever call created it.
 
 Vector rows and `documents_fts` rows share the payload `rowid`. Keep that rowid stable when updating a document or query.
 

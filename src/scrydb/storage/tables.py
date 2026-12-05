@@ -46,8 +46,9 @@ class EmbeddingTable(Mapping):
     """Read-only ``{id: np.ndarray}`` view over a precision's embedding table,
     joined back to its parent ``documents``/``queries`` table by rowid.
 
-    *precision* is ``"binary"`` (packed bits, ``np.uint8``), ``"int8"``
-    (``np.int8``), or ``"float"`` (full-precision, ``np.float32``). If the
+    *precision* is ``"binary"`` (packed bits, ``np.uint8``), ``"int4"``
+    (packed 4-bit nibbles, ``np.uint8``), ``"int8"`` (``np.int8``), ``"int16"``
+    (``np.int16``), or ``"float"`` (full-precision, ``np.float32``). If the
     underlying table hasn't been created yet (nothing has been indexed at
     that precision), this behaves as an empty mapping rather than raising.
     """

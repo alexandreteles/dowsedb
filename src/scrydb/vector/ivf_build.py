@@ -173,7 +173,7 @@ def _drop_empty_clusters(labels, centroids, cluster_count):
     return remap[labels], np.ascontiguousarray(centroids[non_empty]), counts[non_empty]
 
 
-def build_ivf_files(rows, norms, coordinate_peaks, directory, memory_budget):
+def build_ivf_files(rows, norms, coordinate_peaks, directory, memory_budget, prefix: str = "float"):
     """Build and persist memmapped IVF packed files in *directory*, returning all arrays."""
     document_count, dimension_count = rows.shape
     cluster_count = cluster_count_for_corpus(document_count)
@@ -199,23 +199,23 @@ def build_ivf_files(rows, norms, coordinate_peaks, directory, memory_budget):
 
     scales = np.maximum((coordinate_peaks / 127.0).astype(np.float32), np.finfo(np.float32).tiny)
     packed_blocks = np.lib.format.open_memmap(
-        directory / "float-i8.npy", mode="w+", dtype=np.int8, shape=(total_blocks, dimension_count, PACKED_ROWS)
+        directory / f"{prefix}-i8.npy", mode="w+", dtype=np.int8, shape=(total_blocks, dimension_count, PACKED_ROWS)
     )
     block_positions = np.lib.format.open_memmap(
-        directory / "float-pos.npy", mode="w+", dtype=np.int32, shape=(total_blocks, PACKED_ROWS)
+        directory / f"{prefix}-pos.npy", mode="w+", dtype=np.int32, shape=(total_blocks, PACKED_ROWS)
     )
     block_lengths = np.lib.format.open_memmap(
-        directory / "float-blen.npy", mode="w+", dtype=np.uint8, shape=(total_blocks,)
+        directory / f"{prefix}-blen.npy", mode="w+", dtype=np.uint8, shape=(total_blocks,)
     )
     block_bounds = np.lib.format.open_memmap(
-        directory / "float-bounds.npy", mode="w+", dtype=np.float32, shape=(total_blocks, 2)
+        directory / f"{prefix}-bounds.npy", mode="w+", dtype=np.float32, shape=(total_blocks, 2)
     )
     pack_fn = _pack_clusters_parallel if parallel_enabled(document_count * dimension_count, _PAR_PACK_OPS) else _pack_clusters_serial
     pack_fn(
         rows, norms, sorted_order, alignments[sorted_order], cluster_doc_offsets, cluster_block_offsets,
         scales.astype(np.float64), packed_blocks, block_positions, block_lengths, block_bounds,
     )
-    np.save(directory / "float-scales.npy", scales)
-    np.save(directory / "float-centroids.npy", centroids)
-    np.save(directory / "float-clusters.npy", cluster_block_offsets)
+    np.save(directory / f"{prefix}-scales.npy", scales)
+    np.save(directory / f"{prefix}-centroids.npy", centroids)
+    np.save(directory / f"{prefix}-clusters.npy", cluster_block_offsets)
     return packed_blocks, scales, block_positions, block_lengths, centroids, cluster_block_offsets, block_bounds

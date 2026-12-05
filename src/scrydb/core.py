@@ -12,32 +12,36 @@ Public surface
     index.batch_search(queries=..., mode=...)  -- many queries -> Run
     index.documents[id] / index.queries[id]    -- mapping-style lookups
     index.document_embeddings[id] / index.query_embeddings[id]
-                                           -- mapping-style embedding lookups
-                                              (``_binary``/``_int8`` variants
-                                              for the quantized vectors)
+                                           -- mapping-style int16 embedding lookups
+                                              (``_binary``/``_int4``/``_int8``/``_int16``/
+                                              ``_float`` variants per precision)
     run.write_trec(path, tag=...)         -- TREC run file
     run.to_dataframe()                    -- pandas, for analysis/eval
 
 ``search``/``batch_search`` take ``mode`` ("lexical", "semantic", or
-"hybrid"), ``precision`` ("binary", "int8", or "float" -- which vector
-representation ``mode="semantic"``/the semantic side of ``mode="hybrid"``
-ranks with), and ``rerank`` (``False``, ``"binary"``, ``"int8"``,
-``"float"``, or ``True`` as a synonym for ``"float"``; the legacy
+"hybrid"), ``precision`` ("binary", "int4", "int8", "int16", or "float" --
+which vector representation ``mode="semantic"``/the semantic side of
+``mode="hybrid"`` ranks with), and ``rerank`` (``False``, ``"binary"``,
+``"int4"``, ``"int8"``, ``"int16"``, ``"float"``, or ``True`` which defaults
+to ``"int16"`` and falls back to ``"float"`` on float-only indexes; the legacy
 ``"hamming"``/``"cosine"`` spellings are accepted as aliases for
-``"binary"``/``"float"``), which together select any of a dozen standard
-strategies, e.g.:
+``"binary"``/``"float"``), which together select any standard strategy, e.g.:
 
     BM25                              mode="lexical",  rerank=False
     BM25 >> Binary/Hamming            mode="lexical",  rerank="binary"
+    BM25 >> Int4                      mode="lexical",  rerank="int4"
     BM25 >> Int8                      mode="lexical",  rerank="int8"
+    BM25 >> Int16/Cosine              mode="lexical",  rerank="int16"
     BM25 >> Float/Cosine              mode="lexical",  rerank="float"
     Binary/Hamming                    mode="semantic", precision="binary"
+    Int4                              mode="semantic", precision="int4"
     Int8                              mode="semantic", precision="int8"
+    Int16/Cosine                      mode="semantic", precision="int16"
     Float/Cosine                      mode="semantic", precision="float"
-    Binary >> Float/Cosine            mode="semantic", precision="binary", rerank="float"
+    Binary >> Int16/Cosine            mode="semantic", precision="binary", rerank=True
     Hybrid/RRF                        mode="hybrid"
 
-Vector search (binary Hamming, int8 cosine, and float cosine) is powered by
+Vector search (binary Hamming and int4/int8/int16/float cosine) is powered by
 Numba kernels over SQLite tables and memory-mapped snapshots.
 
 Requires: numpy, numba, tqdm, msgspec (on CPython), pandas (for ``to_dataframe``),
@@ -153,6 +157,18 @@ class Index:
 
     @property
     def document_embeddings(self) -> EmbeddingTable:
+        """Read-only mapping ``{doc_id: int16 ndarray}`` of default int16-quantized
+        document embeddings (requires ``store_int16_embeddings=True``)."""
+        return EmbeddingTable(self.conn, "documents", "int16")
+
+    @property
+    def document_embeddings_int16(self) -> EmbeddingTable:
+        """Read-only mapping ``{doc_id: int16 ndarray}`` of int16-quantized
+        document embeddings (requires ``store_int16_embeddings=True``)."""
+        return EmbeddingTable(self.conn, "documents", "int16")
+
+    @property
+    def document_embeddings_float(self) -> EmbeddingTable:
         """Read-only mapping ``{doc_id: float32 ndarray}`` of full-precision
         document embeddings (requires ``store_full_embeddings=True``)."""
         return EmbeddingTable(self.conn, "documents", "float")
@@ -170,7 +186,25 @@ class Index:
         return EmbeddingTable(self.conn, "documents", "int8")
 
     @property
+    def document_embeddings_int4(self) -> EmbeddingTable:
+        """Read-only mapping ``{doc_id: uint8 ndarray}`` of packed int4-quantized
+        document embeddings (requires ``store_int4_embeddings=True``)."""
+        return EmbeddingTable(self.conn, "documents", "int4")
+
+    @property
     def query_embeddings(self) -> EmbeddingTable:
+        """Read-only mapping ``{query_id: int16 ndarray}`` of default int16-quantized
+        query embeddings (requires ``store_int16_embeddings=True``)."""
+        return EmbeddingTable(self.conn, "queries", "int16")
+
+    @property
+    def query_embeddings_int16(self) -> EmbeddingTable:
+        """Read-only mapping ``{query_id: int16 ndarray}`` of int16-quantized
+        query embeddings (requires ``store_int16_embeddings=True``)."""
+        return EmbeddingTable(self.conn, "queries", "int16")
+
+    @property
+    def query_embeddings_float(self) -> EmbeddingTable:
         """Read-only mapping ``{query_id: float32 ndarray}`` of full-precision
         query embeddings (requires ``store_full_embeddings=True``)."""
         return EmbeddingTable(self.conn, "queries", "float")
@@ -187,6 +221,12 @@ class Index:
         query embeddings (requires ``store_int8_embeddings=True``)."""
         return EmbeddingTable(self.conn, "queries", "int8")
 
+    @property
+    def query_embeddings_int4(self) -> EmbeddingTable:
+        """Read-only mapping ``{query_id: uint8 ndarray}`` of packed int4-quantized
+        query embeddings (requires ``store_int4_embeddings=True``)."""
+        return EmbeddingTable(self.conn, "queries", "int4")
+
     # -- indexing ------------------------------------------------------------
 
     def index_documents(
@@ -197,8 +237,10 @@ class Index:
         embedding_field: str = "emb",
         batch_size: int = 1000,
         limit: "int | None" = None,
-        store_full_embeddings: bool = True,
+        store_full_embeddings: bool = False,
         store_int8_embeddings: bool = False,
+        store_int16_embeddings: bool = True,
+        store_int4_embeddings: bool = False,
     ) -> None:
         """Index documents for lexical (and, if applicable, dense) search.
 
@@ -219,6 +261,8 @@ class Index:
             limit=limit,
             store_full_embeddings=store_full_embeddings,
             store_int8_embeddings=store_int8_embeddings,
+            store_int16_embeddings=store_int16_embeddings,
+            store_int4_embeddings=store_int4_embeddings,
             model=self._model,
         )
 
@@ -230,8 +274,10 @@ class Index:
         embedding_field: str = "emb",
         batch_size: int = 1000,
         limit: "int | None" = None,
-        store_full_embeddings: bool = True,
+        store_full_embeddings: bool = False,
         store_int8_embeddings: bool = False,
+        store_int16_embeddings: bool = True,
+        store_int4_embeddings: bool = False,
     ) -> None:
         """Index test queries, mirroring :meth:`index_documents`."""
         indexing.index_rows(
@@ -245,6 +291,8 @@ class Index:
             limit=limit,
             store_full_embeddings=store_full_embeddings,
             store_int8_embeddings=store_int8_embeddings,
+            store_int16_embeddings=store_int16_embeddings,
+            store_int4_embeddings=store_int4_embeddings,
             model=self._model,
         )
 

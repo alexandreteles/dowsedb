@@ -1,4 +1,4 @@
-"""Exact cosine, int8 quantization, norm, and thread-safe heap kernels."""
+"""Exact cosine, scalar quantization, norm, and thread-safe heap kernels."""
 from __future__ import annotations
 
 import heapq
@@ -24,6 +24,7 @@ __all__ = [
     "packed_scores",
     "parallel_enabled",
     "push_top_float32",
+    "quantize_int16",
     "quantize_int8",
     "row_norms",
     "winners",
@@ -227,17 +228,37 @@ def exact_topk_into(rows, norms, query, query_norm, candidates, limit, out_posit
 # ---------------------------------------------------------------------------
 
 @njit(cache=True)
-def quantize_int8(vector):
-    """Symmetrically quantize a unit-normalized vector into signed int8 [-127, 127]."""
-    squared_sum = 0.0
+def quantize_int16(vector):
+    """Symmetrically quantize a vector into signed int16 [-32767, 32767] by row max-abs."""
+    max_abs = 0.0
     for value in vector:
         component = np.float64(value)
-        squared_sum += component * component
-    norm = np.sqrt(squared_sum)
-    if norm == 0.0 or not np.isfinite(norm):
+        abs_val = -component if component < 0.0 else component
+        if abs_val > max_abs:
+            max_abs = abs_val
+    if max_abs == 0.0 or not np.isfinite(max_abs):
+        return np.zeros(len(vector), dtype=np.int16)
+    quantized = np.empty(len(vector), dtype=np.int16)
+    scale = 32767.0 / max_abs
+    for dim in range(len(vector)):
+        rounded = np.rint(np.float64(vector[dim]) * scale)
+        quantized[dim] = np.int16(32767.0 if rounded > 32767.0 else (-32767.0 if rounded < -32767.0 else rounded))
+    return quantized
+
+
+@njit(cache=True)
+def quantize_int8(vector):
+    """Symmetrically quantize a vector into signed int8 [-127, 127] by row max-abs."""
+    max_abs = 0.0
+    for value in vector:
+        component = np.float64(value)
+        abs_val = -component if component < 0.0 else component
+        if abs_val > max_abs:
+            max_abs = abs_val
+    if max_abs == 0.0 or not np.isfinite(max_abs):
         return np.zeros(len(vector), dtype=np.int8)
     quantized = np.empty(len(vector), dtype=np.int8)
-    scale = 127.0 / norm
+    scale = 127.0 / max_abs
     for dim in range(len(vector)):
         rounded = np.rint(np.float64(vector[dim]) * scale)
         quantized[dim] = np.int8(127.0 if rounded > 127.0 else (-127.0 if rounded < -127.0 else rounded))

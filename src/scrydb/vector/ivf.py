@@ -45,21 +45,21 @@ class IVFIndex:
         self.cluster_count = len(centroids)
 
     @classmethod
-    def build(cls, rows, norms, coordinate_peaks, directory, memory_budget) -> "IVFIndex":
-        return cls(*build_ivf_files(rows, norms, coordinate_peaks, directory, memory_budget))
+    def build(cls, rows, norms, coordinate_peaks, directory, memory_budget, prefix: str = "float") -> "IVFIndex":
+        return cls(*build_ivf_files(rows, norms, coordinate_peaks, directory, memory_budget, prefix=prefix))
 
     @classmethod
-    def open(cls, directory, open_array) -> "IVFIndex | None":
-        if not (directory / "float-centroids.npy").exists():
+    def open(cls, directory, open_array, prefix: str = "float") -> "IVFIndex | None":
+        if not (directory / f"{prefix}-centroids.npy").exists():
             return None
         return cls(
-            packed_blocks=open_array(directory / "float-i8.npy"),
-            scales=np.load(directory / "float-scales.npy"),
-            block_positions=open_array(directory / "float-pos.npy"),
-            block_lengths=open_array(directory / "float-blen.npy"),
-            centroids=np.load(directory / "float-centroids.npy"),
-            cluster_block_offsets=np.load(directory / "float-clusters.npy"),
-            block_bounds=open_array(directory / "float-bounds.npy"),
+            packed_blocks=open_array(directory / f"{prefix}-i8.npy"),
+            scales=np.load(directory / f"{prefix}-scales.npy"),
+            block_positions=open_array(directory / f"{prefix}-pos.npy"),
+            block_lengths=open_array(directory / f"{prefix}-blen.npy"),
+            centroids=np.load(directory / f"{prefix}-centroids.npy"),
+            cluster_block_offsets=np.load(directory / f"{prefix}-clusters.npy"),
+            block_bounds=open_array(directory / f"{prefix}-bounds.npy"),
         )
 
     def _scale_query(self, unit_query: np.ndarray) -> tuple[np.ndarray, float]:

@@ -50,12 +50,12 @@ def _rerank_type(value: str):
     normalized = value.lower()
     if normalized in ("none", "false", ""):
         return False
-    if normalized in ("binary", "int8", "float", "hamming", "cosine"):
+    if normalized in ("binary", "int4", "int8", "int16", "float", "hamming", "cosine"):
         return normalized
     if normalized == "true":
         return True
     raise argparse.ArgumentTypeError(
-        f"invalid rerank {value!r}; expected none, binary, int8, float "
+        f"invalid rerank {value!r}; expected none, binary, int4, int8, int16, float "
         "(or the legacy aliases hamming/cosine)"
     )
 
@@ -83,7 +83,9 @@ def _index_files(index, args, documents, queries):
     options = dict(
         text_field=args.text_field,
         embedding_field=args.embedding_field,
+        store_int16_embeddings=args.store_int16,
         store_int8_embeddings=args.store_int8,
+        store_int4_embeddings=args.store_int4,
         store_full_embeddings=args.store_full,
     )
     if documents:
@@ -218,15 +220,23 @@ def _add_field_args(parser: argparse.ArgumentParser) -> None:
         "--embedding-field", default=_env("SCRYDB_EMBEDDING_FIELD", "emb"), help="env: SCRYDB_EMBEDDING_FIELD"
     )
     parser.add_argument(
+        "--store-int16", action=argparse.BooleanOptionalAction,
+        default=_env_bool("SCRYDB_STORE_INT16", True),
+        help="Store int16 vectors (default enabled). Use --no-store-int16 to omit them "
+             "(env: SCRYDB_STORE_INT16).",
+    )
+    parser.add_argument(
         "--store-full", action=argparse.BooleanOptionalAction,
-        default=_env_bool("SCRYDB_STORE_FULL", True),
-        help="Store float vectors (default enabled). Use --no-store-full to omit them "
-             "(env: SCRYDB_STORE_FULL).",
+        default=_env_bool("SCRYDB_STORE_FULL", False),
+        help="Also store full float32 vectors (default disabled; env: SCRYDB_STORE_FULL).",
     )
     parser.add_argument(
         "--store-int8", action="store_true", default=_env_bool("SCRYDB_STORE_INT8", False),
-        help="Also store int8-quantized embeddings, in addition to the always-stored binary "
-             "embeddings and (by default) full-precision embeddings (env: SCRYDB_STORE_INT8)",
+        help="Also store int8-quantized embeddings (env: SCRYDB_STORE_INT8).",
+    )
+    parser.add_argument(
+        "--store-int4", action="store_true", default=_env_bool("SCRYDB_STORE_INT4", False),
+        help="Also store int4-quantized embeddings (env: SCRYDB_STORE_INT4).",
     )
 
 
@@ -248,13 +258,13 @@ def _add_search_args(parser: argparse.ArgumentParser) -> None:
         help="env: SCRYDB_MODE (default: %(default)s)",
     )
     parser.add_argument(
-        "--precision", choices=["binary", "int8", "float"], default=_env("SCRYDB_PRECISION", "binary"),
+        "--precision", choices=["binary", "int4", "int8", "int16", "float"], default=_env("SCRYDB_PRECISION", "binary"),
         help="Vector precision for mode=semantic/hybrid's semantic side "
              "(env: SCRYDB_PRECISION, default: %(default)s)",
     )
     parser.add_argument(
         "--rerank", type=_rerank_type, default=_rerank_type(_env("SCRYDB_RERANK", "none")),
-        help="none, binary, int8, or float (legacy aliases hamming/cosine also accepted) "
+        help="none, binary, int4, int8, int16, or float (legacy aliases hamming/cosine also accepted) "
              "(env: SCRYDB_RERANK, default: none)",
     )
     parser.add_argument(
@@ -263,7 +273,7 @@ def _add_search_args(parser: argparse.ArgumentParser) -> None:
     nprobe_env = _env("SCRYDB_NPROBE")
     parser.add_argument(
         "--nprobe", type=int, default=int(nprobe_env) if nprobe_env is not None else None,
-        help="Optional approximate float search probes on snapshots; omit for exact search (env: SCRYDB_NPROBE)",
+        help="Optional approximate int16/float search probes on snapshots; omit for exact search (env: SCRYDB_NPROBE)",
     )
 
 
