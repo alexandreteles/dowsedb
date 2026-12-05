@@ -1,4 +1,4 @@
-"""Spherical k-means clustering and SIMD block packing for IVF float snapshots."""
+"""Spherical e-means clustering and SIMD block packing for IVF float snapshots."""
 from __future__ import annotations
 
 import math
@@ -7,9 +7,12 @@ import numpy as np
 from numba import njit, prange
 
 from .packed import PACKED_ROWS
-from .parallel import parallel_enabled
+from .parallel import available_cores, parallel_enabled
 
 IVF_MIN_DOCS = 4096
+_EMEANS_EPOCHS = 3
+_MIN_TRAINING_SAMPLES = 32_768
+_SAMPLES_PER_CLUSTER = 48
 _PAR_PACK_OPS = 2_000_000
 
 
@@ -18,17 +21,6 @@ def cluster_count_for_corpus(document_count: int) -> int:
     if document_count < IVF_MIN_DOCS:
         return 0
     return min(4096, max(32, min(document_count // 128, int(round(1.6 * math.sqrt(document_count))))))
-
-
-@njit(cache=True)
-def _accumulate_cluster_sums(sample_vectors, cluster_labels, cluster_count):
-    dimension_count = sample_vectors.shape[1]
-    cluster_sums = np.zeros((cluster_count, dimension_count), dtype=np.float64)
-    for sample_index in range(len(cluster_labels)):
-        cluster_index = cluster_labels[sample_index]
-        for dim in range(dimension_count):
-            cluster_sums[cluster_index, dim] += np.float64(sample_vectors[sample_index, dim])
-    return cluster_sums
 
 
 @njit(cache=True)
@@ -125,21 +117,34 @@ def _pack_clusters_parallel(
         )
 
 
-def _train_spherical_kmeans(sample_vectors: np.ndarray, cluster_count: int, iterations: int = 10) -> np.ndarray:
-    rng = np.random.default_rng(0)
-    sample_count = len(sample_vectors)
-    centroids = np.ascontiguousarray(sample_vectors[rng.choice(sample_count, size=cluster_count, replace=False)])
-    for _ in range(iterations):
-        labels = np.argmax(sample_vectors @ centroids.T, axis=1)
-        cluster_sums = _accumulate_cluster_sums(sample_vectors, labels, cluster_count)
-        sum_norms = np.linalg.norm(cluster_sums, axis=1, keepdims=True)
-        empty_clusters = (sum_norms[:, 0] <= 1e-12) | ~np.isfinite(sum_norms[:, 0])
-        if empty_clusters.any():
-            replacements = rng.choice(sample_count, size=int(empty_clusters.sum()), replace=False)
-            cluster_sums[empty_clusters] = sample_vectors[replacements]
-            sum_norms = np.linalg.norm(cluster_sums, axis=1, keepdims=True)
-        centroids = np.ascontiguousarray((cluster_sums / sum_norms).astype(np.float32))
-    return centroids
+def _train_spherical_emeans(sample_vectors: np.ndarray, cluster_count: int) -> np.ndarray:
+    """Train unit-sphere IVF centroids using Faiss's NumPy spherical e-means."""
+    # Lazy import keeps Snapshot.open() and non-IVF paths free of Faiss startup overhead.
+    import faiss
+    from faiss.contrib.e_means import NumpyEmeans
+
+    dimension_count = sample_vectors.shape[1]
+    previous_threads = faiss.omp_get_max_threads()
+    faiss.omp_set_num_threads(available_cores())
+    try:
+        model = NumpyEmeans(
+            dimension_count,
+            cluster_count,
+            nepochs=_EMEANS_EPOCHS,
+            batch_law="throughput",
+            spherical=True,
+            seed=0,
+            capture_assignments=False,
+        )
+        centroids, _ = model.train(sample_vectors)
+    finally:
+        faiss.omp_set_num_threads(previous_threads)
+
+    centroid_norms = np.linalg.norm(centroids.astype(np.float64), axis=1)
+    valid = np.isfinite(centroid_norms) & (centroid_norms > 1e-12)
+    if not valid.all():
+        centroids = centroids[valid] if valid.any() else sample_vectors[:1]
+    return np.ascontiguousarray(centroids, dtype=np.float32)
 
 
 def _assign_documents_to_clusters(rows, norms, centroids, memory_budget):
@@ -173,15 +178,15 @@ def build_ivf_files(rows, norms, coordinate_peaks, directory, memory_budget):
     document_count, dimension_count = rows.shape
     cluster_count = cluster_count_for_corpus(document_count)
     rng = np.random.default_rng(0)
-    sample_count = min(document_count, max(32_768, cluster_count * 48))
+    sample_count = min(document_count, max(_MIN_TRAINING_SAMPLES, cluster_count * _SAMPLES_PER_CLUSTER))
     sample_indices = np.sort(rng.choice(document_count, size=sample_count, replace=False))
     sample_vectors = np.ascontiguousarray(
         (rows[sample_indices].astype(np.float64) / norms[sample_indices, None]).astype(np.float32)
     )
 
-    centroids = _train_spherical_kmeans(sample_vectors, cluster_count)
+    centroids = _train_spherical_emeans(sample_vectors, cluster_count)
     labels, alignments = _assign_documents_to_clusters(rows, norms, centroids, memory_budget)
-    labels, centroids, counts = _drop_empty_clusters(labels, centroids, cluster_count)
+    labels, centroids, counts = _drop_empty_clusters(labels, centroids, len(centroids))
 
     # Order within each cluster by descending alignment so outer blocks have tighter caps.
     sorted_order = np.lexsort((-alignments, labels))

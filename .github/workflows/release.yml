@@ -20,7 +20,7 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       # Guard against publishing a tag that disagrees with pyproject.toml.
       - name: Check tag matches project version
