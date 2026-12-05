@@ -77,7 +77,14 @@ def _open_index(args: argparse.Namespace, *, attach_model: bool = True) -> Index
         if args.backend != "libsql":
             raise SystemExit("scrydb: --auth-token requires --backend libsql")
         connect_kwargs["auth_token"] = args.auth_token
-    index = Index.open(args.db, backend=args.backend, **connect_kwargs)
+    index = Index.open(
+        args.db,
+        backend=args.backend,
+        wal=args.wal,
+        warm_writer=args.warm_writer,
+        lexical_threads=args.lexical_threads,
+        **connect_kwargs,
+    )
     if args.sync_url:
         index.sync()
     if attach_model and getattr(args, "model", None):
@@ -212,6 +219,21 @@ def _add_db_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--auth-token", default=_env("SCRYDB_AUTH_TOKEN"),
         help="Auth token for --sync-url; requires --backend libsql (env: SCRYDB_AUTH_TOKEN)",
+    )
+    parser.add_argument(
+        "--wal", action=argparse.BooleanOptionalAction, default=_env_bool("SCRYDB_WAL", False),
+        help="Enable SQLite WAL journal mode + synchronous=NORMAL (env: SCRYDB_WAL)",
+    )
+    parser.add_argument(
+        "--warm-writer", action=argparse.BooleanOptionalAction, default=_env_bool("SCRYDB_WARM_WRITER", False),
+        help="Keep a reusable Tantivy writer open across commits (env: SCRYDB_WARM_WRITER)",
+    )
+    lexical_threads_env = _env("SCRYDB_LEXICAL_THREADS")
+    parser.add_argument(
+        "--lexical-threads",
+        type=int,
+        default=int(lexical_threads_env) if lexical_threads_env is not None else None,
+        help="Override Tantivy indexing thread count (env: SCRYDB_LEXICAL_THREADS)",
     )
 
 

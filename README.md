@@ -64,6 +64,17 @@ metadata. If you used custom field names for indexing, pass the same
 `id_field`, `text_field`, and `embedding_field`. After many edits to document
 text, run `scrydb optimize --db idx.db`.
 
+For high-throughput live writes:
+- Tantivy commits and reader reloads are deferred automatically until the next
+  lexical/hybrid search, `index.flush()`, `index.close()`, or 1,000 buffered docs.
+- Group multiple write calls into one atomic SQLite transaction + one Tantivy
+  commit with `with index.batch():`, or keep a reusable writer open across
+  interleaved write/search loops with `with index.warm_writer():` (or
+  `Index.open(..., warm_writer=True)`).
+- Pass `wal=True` (`--wal` / `SCRYDB_WAL=1`) to opt in to SQLite WAL +
+  `synchronous=NORMAL`, and `lexical_threads=N` (`--lexical-threads`) to
+  override Tantivy indexing threads.
+
 ### Search modes, precision, and rerank
 
 `search()`/`batch_search()` take three orthogonal knobs:

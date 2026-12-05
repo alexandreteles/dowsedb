@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Mapping
-from contextlib import ExitStack
+from contextlib import nullcontext
 from itertools import islice
 from typing import Iterator
 
@@ -41,8 +41,10 @@ def index_rows(
     model,
     lexical_store=None,
     decode_payload=None,
+    in_batch: bool = False,
+    batch_lexical_queue=None,
 ) -> None:
-    """Ingest normalized rows into *table*, Tantivy (for documents), and vector tables in atomic batches."""
+    """Ingest normalized rows into *table*, Tantivy (for documents), and vector tables."""
     precisions = ["binary"]
     if store_int4_embeddings:
         precisions.append("int4")
@@ -59,25 +61,32 @@ def index_rows(
         rows = islice(rows, max(0, limit))
 
     progress = tqdm(rows, desc=f"Indexing {table}", unit="rows", unit_scale=True, total=limit)
-    with progress, ExitStack() as stack:
+    with progress:
         records = index_records(progress, id_field, text_field, embedding_field, table == "queries")
-        apply_lexical = None
         # Repeated IDs take their last payload, text, and vector in this batch.
         while batch := dict(islice(records, batch_size)):
-            lexical_update = _write_batch(conn, table, batch, precisions, text_field, model)
+            lexical_update = _write_batch(conn, table, batch, precisions, text_field, model, in_batch=in_batch)
             if lexical_update is not None and lexical_store is not None:
-                existing_ids, text_batch, prev_version, new_version = lexical_update
-                if apply_lexical is None:
-                    # Lazily open one Tantivy writer sized to the actual batch, after SQLite commits.
-                    apply_lexical, needs_first = stack.enter_context(
-                        lexical_store.write_session(conn, decode_payload, len(text_batch), prev_version)
+                if in_batch and batch_lexical_queue is not None:
+                    # Wait until the enclosing Index.batch() commits SQLite before staging in Tantivy.
+                    batch_lexical_queue.append(lexical_update)
+                else:
+                    existing_ids, text_batch, prev_version, new_version = lexical_update
+                    lexical_store.stage_batch(
+                        conn, decode_payload, existing_ids, text_batch, prev_version, new_version
                     )
-                    if not needs_first:
-                        continue
-                apply_lexical(existing_ids, text_batch, new_version)
 
 
-def _write_batch(conn: sqlite3.Connection, table: str, batch: dict, precisions: "list[str]", text_field: str, model):
+def _write_batch(
+    conn: sqlite3.Connection,
+    table: str,
+    batch: dict,
+    precisions: "list[str]",
+    text_field: str,
+    model,
+    *,
+    in_batch: bool = False,
+):
     payloads, texts, embeddings, pending = [], [], [], []
     for item_id, (payload, text, vector) in batch.items():
         if table == "documents":
@@ -91,7 +100,8 @@ def _write_batch(conn: sqlite3.Connection, table: str, batch: dict, precisions: 
             pending.append((item_id, text))
     if pending:
         _encode_pending_texts(model, pending, embeddings, table == "queries")
-    with conn:
+    txn = nullcontext() if in_batch else conn
+    with txn:
         id_rowids, existing = _flush_payloads(conn, table, payloads)
         if table == "queries":
             store_query_text_field(conn, text_field, batch)
@@ -153,12 +163,13 @@ def _flush_vector_embeddings(
                 conn.executemany(f"DELETE FROM {target_table} WHERE rowid = ?", delete_rows)
     if not embedding_batch:
         return
-    dim = vector_storage.batch_dimension(embedding_batch)
+    dim, matrix = vector_storage.batch_matrix(embedding_batch)
+    ordered_rowids = [id_rowids[item_id] for item_id, _ in embedding_batch]
     for precision in precisions:
         target_table = f"vec_{table}_{precision}"
         vector_storage.ensure_vector_table(conn, target_table, precision, dim)
-        rows = [(id_rowids[item_id], vector_storage.encode(vector, precision)) for item_id, vector in embedding_batch]
-        conn.executemany(f"INSERT INTO {target_table}(rowid,embedding) VALUES (?,?)", rows)
+        blobs = vector_storage.encode_batch(matrix, precision)
+        conn.executemany(f"INSERT INTO {target_table}(rowid,embedding) VALUES (?,?)", list(zip(ordered_rowids, blobs)))
 
 
 def optimize_fts(conn: sqlite3.Connection, lexical_store, decode_payload) -> None:

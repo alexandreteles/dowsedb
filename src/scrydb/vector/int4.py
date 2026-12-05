@@ -7,8 +7,70 @@ from numba import njit, prange
 from .parallel import parallel_enabled
 
 _PAR_INT4_OPS = 2_000_000
+_PAR_INT4_QUANT_OPS = 250_000
 _INT4_OFFSET = np.int32(8)
 _INT4_MASK = np.uint8(0x0F)
+
+
+@njit(inline="always")
+def _quantize_int4_row(rows, out, row_index):
+    dimension_count = rows.shape[1]
+    byte_count = (dimension_count + 1) // 2
+    max_abs = 0.0
+    squared_sum = 0.0
+    for dim in range(dimension_count):
+        component = np.float64(rows[row_index, dim])
+        abs_val = -component if component < 0.0 else component
+        if abs_val > max_abs:
+            max_abs = abs_val
+        squared_sum += component * component
+    if max_abs == 0.0 or not np.isfinite(max_abs) or not np.isfinite(squared_sum):
+        for byte_index in range(byte_count):
+            out[row_index, byte_index] = np.uint8(0x88)
+        return
+    rms = np.sqrt(squared_sum / np.float64(dimension_count))
+    bound = 3.0 * rms
+    if max_abs < bound:
+        bound = max_abs
+    scale = 7.0 / bound
+    for byte_index in range(byte_count):
+        even_dim = byte_index * 2
+        scaled_lo = np.rint(np.float64(rows[row_index, even_dim]) * scale)
+        clamped_lo = 7.0 if scaled_lo > 7.0 else (-7.0 if scaled_lo < -7.0 else scaled_lo)
+        lo_nibble = np.uint8(np.int32(clamped_lo) + _INT4_OFFSET)
+        odd_dim = even_dim + 1
+        if odd_dim < dimension_count:
+            scaled_hi = np.rint(np.float64(rows[row_index, odd_dim]) * scale)
+            clamped_hi = 7.0 if scaled_hi > 7.0 else (-7.0 if scaled_hi < -7.0 else scaled_hi)
+            hi_nibble = np.uint8(np.int32(clamped_hi) + _INT4_OFFSET)
+        else:
+            hi_nibble = np.uint8(_INT4_OFFSET)
+        out[row_index, byte_index] = lo_nibble | (hi_nibble << np.uint8(4))
+
+
+@njit(cache=True)
+def _quantize_int4_batch_serial(rows):
+    byte_count = (rows.shape[1] + 1) // 2
+    out = np.empty((len(rows), byte_count), dtype=np.uint8)
+    for row_index in range(len(rows)):
+        _quantize_int4_row(rows, out, row_index)
+    return out
+
+
+@njit(cache=True, parallel=True)
+def _quantize_int4_batch_parallel(rows):
+    byte_count = (rows.shape[1] + 1) // 2
+    out = np.empty((len(rows), byte_count), dtype=np.uint8)
+    for row_index in prange(len(rows)):
+        _quantize_int4_row(rows, out, row_index)
+    return out
+
+
+def quantize_int4_batch(rows):
+    """Quantize a 2-D vector batch into packed signed int4 across available CPU cores."""
+    if parallel_enabled(rows.size, _PAR_INT4_QUANT_OPS):
+        return _quantize_int4_batch_parallel(rows)
+    return _quantize_int4_batch_serial(rows)
 
 
 @njit(cache=True)

@@ -25,13 +25,16 @@ __all__ = [
     "parallel_enabled",
     "push_top_float32",
     "quantize_int16",
+    "quantize_int16_batch",
     "quantize_int8",
+    "quantize_int8_batch",
     "row_norms",
     "winners",
 ]
 
 _PAR_DOT_OPS = 2_000_000
 _PAR_NORM_OPS = 2_000_000
+_PAR_QUANT_OPS = 250_000
 
 
 @njit(cache=True, fastmath={"reassoc", "contract"})
@@ -226,6 +229,90 @@ def exact_topk_into(rows, norms, query, query_norm, candidates, limit, out_posit
 # ---------------------------------------------------------------------------
 # Quantization and norm helpers
 # ---------------------------------------------------------------------------
+
+@njit(inline="always")
+def _quantize_int16_row(rows, out, row_index):
+    dimension_count = rows.shape[1]
+    max_abs = 0.0
+    for dim in range(dimension_count):
+        component = np.float64(rows[row_index, dim])
+        abs_val = -component if component < 0.0 else component
+        if abs_val > max_abs:
+            max_abs = abs_val
+    if max_abs == 0.0 or not np.isfinite(max_abs):
+        for dim in range(dimension_count):
+            out[row_index, dim] = np.int16(0)
+        return
+    scale = 32767.0 / max_abs
+    for dim in range(dimension_count):
+        rounded = np.rint(np.float64(rows[row_index, dim]) * scale)
+        out[row_index, dim] = np.int16(32767.0 if rounded > 32767.0 else (-32767.0 if rounded < -32767.0 else rounded))
+
+
+@njit(cache=True)
+def _quantize_int16_batch_serial(rows):
+    out = np.empty(rows.shape, dtype=np.int16)
+    for row_index in range(len(rows)):
+        _quantize_int16_row(rows, out, row_index)
+    return out
+
+
+@njit(cache=True, parallel=True)
+def _quantize_int16_batch_parallel(rows):
+    out = np.empty(rows.shape, dtype=np.int16)
+    for row_index in prange(len(rows)):
+        _quantize_int16_row(rows, out, row_index)
+    return out
+
+
+def quantize_int16_batch(rows):
+    """Symmetrically quantize a 2-D vector batch into signed int16 across available CPU cores."""
+    if parallel_enabled(rows.size, _PAR_QUANT_OPS):
+        return _quantize_int16_batch_parallel(rows)
+    return _quantize_int16_batch_serial(rows)
+
+
+@njit(inline="always")
+def _quantize_int8_row(rows, out, row_index):
+    dimension_count = rows.shape[1]
+    max_abs = 0.0
+    for dim in range(dimension_count):
+        component = np.float64(rows[row_index, dim])
+        abs_val = -component if component < 0.0 else component
+        if abs_val > max_abs:
+            max_abs = abs_val
+    if max_abs == 0.0 or not np.isfinite(max_abs):
+        for dim in range(dimension_count):
+            out[row_index, dim] = np.int8(0)
+        return
+    scale = 127.0 / max_abs
+    for dim in range(dimension_count):
+        rounded = np.rint(np.float64(rows[row_index, dim]) * scale)
+        out[row_index, dim] = np.int8(127.0 if rounded > 127.0 else (-127.0 if rounded < -127.0 else rounded))
+
+
+@njit(cache=True)
+def _quantize_int8_batch_serial(rows):
+    out = np.empty(rows.shape, dtype=np.int8)
+    for row_index in range(len(rows)):
+        _quantize_int8_row(rows, out, row_index)
+    return out
+
+
+@njit(cache=True, parallel=True)
+def _quantize_int8_batch_parallel(rows):
+    out = np.empty(rows.shape, dtype=np.int8)
+    for row_index in prange(len(rows)):
+        _quantize_int8_row(rows, out, row_index)
+    return out
+
+
+def quantize_int8_batch(rows):
+    """Symmetrically quantize a 2-D vector batch into signed int8 across available CPU cores."""
+    if parallel_enabled(rows.size, _PAR_QUANT_OPS):
+        return _quantize_int8_batch_parallel(rows)
+    return _quantize_int8_batch_serial(rows)
+
 
 @njit(cache=True)
 def quantize_int16(vector):

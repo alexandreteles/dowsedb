@@ -39,6 +39,12 @@ def connect(
     raise ValueError(f"Unknown backend {backend!r}; expected one of {BACKENDS}")
 
 
+def configure_wal(conn) -> None:
+    """Enable WAL journaling and ``synchronous=NORMAL`` for faster concurrent writes."""
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+
+
 def total_changes(conn) -> int:
     """Return cumulative row modifications for *conn* across sqlite3 and libsql."""
     changes = getattr(conn, "total_changes", None)

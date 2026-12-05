@@ -92,6 +92,45 @@ def test_tantivy_no_fts5_tables_unicode_and_sidecar_rebuild(tmp_path):
         assert [h.id for h in hits] == ["u1"]
 
 
+def test_deferred_flush_batch_warm_writer_wal_and_threads(tmp_path):
+    db_path = tmp_path / "write_opts.db"
+    with Index.open(db_path, wal=True, lexical_threads=2) as idx:
+        assert idx.conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert idx.conn.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
+
+        # Default deferred flushing buffers 1-by-1 upserts and deduplicates before lexical read.
+        idx.index_documents([{"id": "d0", "text": "first draft alpha", "emb": _vec(0)}])
+        idx.index_documents([{"id": "d0", "text": "second draft beta", "emb": _vec(0)}])
+        idx.index_documents([{"id": "d1", "text": "third draft gamma", "emb": _vec(1)}])
+        assert idx.search("alpha", mode="lexical") == []
+        assert [h.id for h in idx.search("beta", mode="lexical")] == ["d0"]
+        assert [h.id for h in idx.search("gamma", mode="lexical")] == ["d1"]
+
+        # Index.batch() groups multiple writes atomically (rollback discards both SQLite and Tantivy).
+        with pytest.raises(sqlite3.DatabaseError):
+            with idx.batch():
+                idx.index_documents([{"id": "d_ok", "text": "rolled back token", "emb": _vec(2)}])
+                idx.index_documents([{"id": "d_bad", "text": "bad dim", "emb": _vec(3) * 2}])
+        assert "d_ok" not in idx.documents
+        assert idx.search("rolled", mode="lexical") == []
+
+        with idx.batch():
+            idx.index_documents([{"id": "d2", "text": "batched delta", "emb": _vec(2)}])
+            idx.index_documents([{"id": "d3", "text": "batched epsilon", "emb": _vec(3)}])
+        assert {h.id for h in idx.search("batched", mode="lexical")} == {"d2", "d3"}
+
+        # warm_writer() keeps a reusable Tantivy writer across interleaved write + lexical reads.
+        with idx.warm_writer():
+            idx.index_documents([{"id": "d4", "text": "interleaved zeta", "emb": _vec(4)}])
+            assert [h.id for h in idx.search("zeta", mode="lexical")] == ["d4"]
+            idx.index_documents([{"id": "d5", "text": "interleaved eta", "emb": _vec(5)}])
+            assert [h.id for h in idx.search("eta", mode="lexical")] == ["d5"]
+        assert idx._lexical._writer is None
+
+    with pytest.raises(ValueError, match="lexical_threads"):
+        Index.open(db_path, lexical_threads=0)
+
+
 @pytest.mark.parametrize("precision", ["binary", "int4", "int8", "int16", "float"])
 def test_semantic_search_ranks_query_id_first(index, precision):
     run = index.batch_search(mode="semantic", precision=precision)

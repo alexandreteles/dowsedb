@@ -19,6 +19,23 @@ __all__ = [
 ]
 
 
+def _render_spans(raw_bytes: bytes, spans: "list[tuple[int, int]]", pre: str, post: str) -> str:
+    if not spans:
+        return raw_bytes.decode("utf-8")
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start < cursor or end > len(raw_bytes):
+            continue
+        parts.append(raw_bytes[cursor:start].decode("utf-8"))
+        parts.append(pre)
+        parts.append(raw_bytes[start:end].decode("utf-8"))
+        parts.append(post)
+        cursor = end
+    parts.append(raw_bytes[cursor:].decode("utf-8"))
+    return "".join(parts)
+
+
 def lexical_rank(
     conn: sqlite3.Connection,
     lexical_store,
@@ -42,19 +59,37 @@ def snippet(
     limit: int = 20,
 ) -> "list[SearchResult]":
     """Short fragments of matching documents with match markup, via Tantivy's ``SnippetGenerator``."""
-    return [
-        SearchResult(id=doc_id, snippet=snippet_text, document=payload)
-        for doc_id, payload, snippet_text in lexical_store.snippet_hits(
-            conn,
-            decode_payload,
-            query,
-            pre=pre,
-            post=post,
-            ellipsis=ellipsis,
-            max_tokens=max_tokens,
-            limit=limit,
+    import tantivy
+
+    from ..storage import sqlite as sqlite_store
+
+    prepared = lexical_store.prepare_markup(conn, decode_payload, query, limit)
+    if prepared is None:
+        return []
+    searcher, parsed, schema, doc_ids = prepared
+    docs = sqlite_store.document_texts_for_ids(conn, doc_ids, decode_payload)
+    generator = tantivy.SnippetGenerator.create(searcher, parsed, schema, "text")
+    generator.set_max_num_chars(max(1, min(int(max_tokens), 64)) * 6)
+
+    results = []
+    for doc_id in doc_ids:
+        if doc_id not in docs:
+            continue
+        payload, text = docs[doc_id]
+        snip = generator.snippet_from_doc(tantivy.Document(text=text))
+        rendered = _render_spans(
+            snip.fragment().encode("utf-8"),
+            [(span.start, span.end) for span in snip.highlighted()],
+            pre,
+            post,
         )
-    ]
+        frag_range = snip.fragment_range()
+        if frag_range.start > 0:
+            rendered = ellipsis + rendered
+        if frag_range.end < len(text.encode("utf-8")):
+            rendered = rendered + ellipsis
+        results.append(SearchResult(id=doc_id, snippet=rendered, document=payload))
+    return results
 
 
 def highlight(
@@ -67,17 +102,29 @@ def highlight(
     limit: int = 20,
 ) -> "list[SearchResult]":
     """Full document text with match markup."""
-    return [
-        SearchResult(id=doc_id, highlight=highlighted_text, document=payload)
-        for doc_id, payload, highlighted_text in lexical_store.highlight_hits(
-            conn,
-            decode_payload,
-            query,
-            pre=pre,
-            post=post,
-            limit=limit,
-        )
-    ]
+    import tantivy
+
+    from ..storage import sqlite as sqlite_store
+
+    prepared = lexical_store.prepare_markup(conn, decode_payload, query, limit)
+    if prepared is None:
+        return []
+    searcher, parsed, schema, doc_ids = prepared
+    docs = sqlite_store.document_texts_for_ids(conn, doc_ids, decode_payload)
+    generator = tantivy.SnippetGenerator.create(searcher, parsed, schema, "text")
+
+    results = []
+    for doc_id in doc_ids:
+        if doc_id not in docs:
+            continue
+        payload, text = docs[doc_id]
+        raw_bytes = text.encode("utf-8")
+        generator.set_max_num_chars(max(16, len(raw_bytes) + 64))
+        snip = generator.snippet_from_doc(tantivy.Document(text=text))
+        base = snip.fragment_range().start
+        spans = [(base + span.start, base + span.end) for span in snip.highlighted()]
+        results.append(SearchResult(id=doc_id, highlight=_render_spans(raw_bytes, spans, pre, post), document=payload))
+    return results
 
 
 def reciprocal_rank_fusion(lexical, semantic, rrf_k: int):

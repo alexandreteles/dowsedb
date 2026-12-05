@@ -40,17 +40,20 @@ class Snapshot(Index):
                     dim = vector_storage.vector_dimension(frozen, f"vec_documents_{precision}")
                     if dim is not None:
                         MATRIX_CLASSES[precision].read(frozen, dim, stage)
-                lexical_store.TantivyStore.build_snapshot(frozen, index._decode_payload, stage / "tantivy")
+                lexical_store.TantivyStore.build_snapshot(
+                    frozen, index._decode_payload, stage / "tantivy", threads=index._lexical._threads
+                )
                 frozen.execute(f"PRAGMA application_id={SNAPSHOT_ID}")
             stage.rename(target)
 
-    def __init__(self, db_path: "str | Path", *, backend: str = "sqlite", **connect_kwargs):
+    def __init__(self, db_path: "str | Path", *, backend: str = "sqlite", **_ignored):
         if db_path is None:
             raise TypeError("Snapshot.open() requires a directory path")
         self.db_path = Path(db_path).resolve()
         self._mapped: dict[str, object] = {}
         self._owns_conn = True
         db = self.db_path / "index.sqlite"
+        connect_kwargs = {k: v for k, v in _ignored.items() if k not in ("wal", "warm_writer", "lexical_threads")}
         self.conn = sqlite_store.connect(db, backend=backend, readonly=True, **connect_kwargs)
         self._lexical = None
         try:
@@ -82,6 +85,15 @@ class Snapshot(Index):
         self._reject_write()
 
     def update_metadata(self, *args, **kwargs) -> None:
+        self._reject_write()
+
+    def batch(self):
+        self._reject_write()
+
+    def warm_writer(self):
+        self._reject_write()
+
+    def flush(self) -> None:
         self._reject_write()
 
     def sync(self) -> None:

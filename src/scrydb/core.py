@@ -1,60 +1,20 @@
-"""
-scrydb — lexical, semantic, and hybrid search built on SQLite.
+"""scrydb — lexical (Tantivy/BM25), semantic (Numba), and hybrid (RRF) search over SQLite.
 
-Public surface
---------------
-    Index.open(path)                      -- open/create an index (pass
-                                              backend="libsql" or conn=...
-                                              for opt-in libSQL / Turso replicas)
-    index.sync()                          -- pull latest state on a libSQL replica
-    index.add_model(model)                -- opt in to dense search
-    index.index_documents(source, ...)    -- index a JSONL path or any
-                                              iterable of dict-like rows
-    index.index_queries(source, ...)      -- same, for the query side
-    index.search(query, mode=...)         -- one query in, ranked list out
-    index.batch_search(queries=..., mode=...)  -- many queries -> Run
-    index.documents[id] / index.queries[id]    -- mapping-style lookups
-    index.document_embeddings[id] / index.query_embeddings[id]
-                                           -- mapping-style int16 embedding lookups
-                                              (``_binary``/``_int4``/``_int8``/``_int16``/
-                                              ``_float`` variants per precision)
-    run.write_trec(path, tag=...)         -- TREC run file
-    run.to_dataframe()                    -- pandas, for analysis/eval
+Public surface: ``Index.open()``, ``add_model()``, ``index_documents()``,
+``index_queries()``, ``batch()``, ``warm_writer()``, ``flush()``, ``sync()``,
+``search()``, ``batch_search()``, ``snippet()``, ``highlight()``, and mapping
+views ``documents``, ``queries``, ``document_embeddings[_binary|_int4|_int8|_int16|_float]``,
+and ``query_embeddings[_binary|_int4|_int8|_int16|_float]``.
 
-``search``/``batch_search`` take ``mode`` ("lexical", "semantic", or
-"hybrid"), ``precision`` ("binary", "int4", "int8", "int16", or "float" --
-which vector representation ``mode="semantic"``/the semantic side of
-``mode="hybrid"`` ranks with), and ``rerank`` (``False``, ``"binary"``,
-``"int4"``, ``"int8"``, ``"int16"``, ``"float"``, or ``True`` as a shorthand
-for ``"int16"``), which together select any standard strategy, e.g.:
-
-    BM25                              mode="lexical",  rerank=False
-    BM25 >> Binary/Hamming            mode="lexical",  rerank="binary"
-    BM25 >> Int4                      mode="lexical",  rerank="int4"
-    BM25 >> Int8                      mode="lexical",  rerank="int8"
-    BM25 >> Int16/Cosine              mode="lexical",  rerank="int16"
-    BM25 >> Float/Cosine              mode="lexical",  rerank="float"
-    Binary/Hamming                    mode="semantic", precision="binary"
-    Int4                              mode="semantic", precision="int4"
-    Int8                              mode="semantic", precision="int8"
-    Int16/Cosine                      mode="semantic", precision="int16"
-    Float/Cosine                      mode="semantic", precision="float"
-    Binary >> Int16/Cosine            mode="semantic", precision="binary", rerank=True
-    Hybrid/RRF                        mode="hybrid"
-
-Lexical search (BM25, snippets, highlighting) is powered by Tantivy in a
-sidecar directory alongside the SQLite database (or inside each Snapshot
-directory). Vector search (binary Hamming and int4/int8/int16/float cosine) is
-powered by Numba kernels over SQLite tables and memory-mapped snapshots.
-
-Requires: numpy, numba, tantivy, faiss-cpu, tqdm, msgspec (on CPython), pandas
-(for ``to_dataframe``), sentence-transformers (only exercised when a model is
-attached or precomputed embeddings are indexed/searched).
+``search``/``batch_search`` take orthogonal ``mode`` (``"lexical"``, ``"semantic"``,
+``"hybrid"``), ``precision`` (``"binary"``, ``"int4"``, ``"int8"``, ``"int16"``,
+``"float"``), and ``rerank`` (``False``, ``True`` -> ``"int16"``, or any precision).
 """
 from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 from .models import Run, SearchResult, SentenceEmbedding
@@ -92,6 +52,9 @@ class Index:
         *,
         backend: str = "sqlite",
         conn=None,
+        wal: bool = False,
+        warm_writer: bool = False,
+        lexical_threads: "int | None" = None,
         **connect_kwargs,
     ):
         if conn is not None:
@@ -108,8 +71,14 @@ class Index:
             self._owns_conn = True
         try:
             self._configure()
+            if wal:
+                sqlite_store.configure_wal(self.conn)
             sqlite_store.create_tables(self.conn)
-            self._lexical = lexical_store.TantivyStore(lexical_store.sidecar_path(self.db_path))
+            self._lexical = lexical_store.TantivyStore(
+                lexical_store.sidecar_path(self.db_path),
+                warm_writer=warm_writer,
+                threads=lexical_threads,
+            )
         except BaseException:
             if self._owns_conn:
                 self.conn.close()
@@ -119,6 +88,8 @@ class Index:
         self._model: "SentenceEmbedding | None" = None
         self._committed_read = False
         self._live_cache = vector_storage.LiveCache()
+        self._batch_depth = 0
+        self._batch_lexical_updates: list = []
 
     @classmethod
     def open(
@@ -128,16 +99,27 @@ class Index:
         fast_json: bool = True,
         backend: str = "sqlite",
         conn=None,
+        wal: bool = False,
+        warm_writer: bool = False,
+        lexical_threads: "int | None" = None,
         **connect_kwargs,
     ) -> "Index":
         """Open or create an index.
 
-        Use ``fast_json=False`` for the standard JSON decoder, ``backend="libsql"``
-        (with optional ``libsql.connect`` keyword arguments such as ``sync_url``
-        and ``auth_token``) for opt-in libSQL / Turso embedded replicas, or pass
-        a pre-opened DB-API connection via ``conn``.
+        Use ``fast_json=False`` for the standard JSON decoder, ``wal=True`` for
+        SQLite WAL + ``synchronous=NORMAL``, ``warm_writer=True`` to keep a
+        reusable Tantivy writer across commits, ``lexical_threads=N`` to override
+        Tantivy indexing threads, ``backend="libsql"`` (with optional
+        ``libsql.connect`` kwargs) for Turso embedded replicas, or pass a
+        pre-opened DB-API connection via ``conn``.
         """
-        kwargs = dict(backend=backend, **connect_kwargs)
+        kwargs = dict(
+            backend=backend,
+            wal=wal,
+            warm_writer=warm_writer,
+            lexical_threads=lexical_threads,
+            **connect_kwargs,
+        )
         if conn is not None:
             kwargs["conn"] = conn
         index = cls(db_path=db_path, **kwargs)
@@ -177,74 +159,62 @@ class Index:
 
     @property
     def document_embeddings(self) -> EmbeddingTable:
-        """Read-only mapping ``{doc_id: int16 ndarray}`` of default int16-quantized
-        document embeddings (requires ``store_int16_embeddings=True``)."""
+        """Read-only mapping ``{doc_id: int16 ndarray}`` of default document embeddings."""
         return EmbeddingTable(self.conn, "documents", "int16")
 
     @property
     def document_embeddings_int16(self) -> EmbeddingTable:
-        """Read-only mapping ``{doc_id: int16 ndarray}`` of int16-quantized
-        document embeddings (requires ``store_int16_embeddings=True``)."""
+        """Read-only mapping ``{doc_id: int16 ndarray}`` of int16 document embeddings."""
         return EmbeddingTable(self.conn, "documents", "int16")
 
     @property
     def document_embeddings_float(self) -> EmbeddingTable:
-        """Read-only mapping ``{doc_id: float32 ndarray}`` of full-precision
-        document embeddings (requires ``store_full_embeddings=True``)."""
+        """Read-only mapping ``{doc_id: float32 ndarray}`` of float32 document embeddings."""
         return EmbeddingTable(self.conn, "documents", "float")
 
     @property
     def document_embeddings_binary(self) -> EmbeddingTable:
-        """Read-only mapping ``{doc_id: uint8 ndarray}`` of binary-quantized
-        (packed-bit) document embeddings."""
+        """Read-only mapping ``{doc_id: uint8 ndarray}`` of packed binary document embeddings."""
         return EmbeddingTable(self.conn, "documents", "binary")
 
     @property
     def document_embeddings_int8(self) -> EmbeddingTable:
-        """Read-only mapping ``{doc_id: int8 ndarray}`` of int8-quantized
-        document embeddings (requires ``store_int8_embeddings=True``)."""
+        """Read-only mapping ``{doc_id: int8 ndarray}`` of int8 document embeddings."""
         return EmbeddingTable(self.conn, "documents", "int8")
 
     @property
     def document_embeddings_int4(self) -> EmbeddingTable:
-        """Read-only mapping ``{doc_id: uint8 ndarray}`` of packed int4-quantized
-        document embeddings (requires ``store_int4_embeddings=True``)."""
+        """Read-only mapping ``{doc_id: uint8 ndarray}`` of packed int4 document embeddings."""
         return EmbeddingTable(self.conn, "documents", "int4")
 
     @property
     def query_embeddings(self) -> EmbeddingTable:
-        """Read-only mapping ``{query_id: int16 ndarray}`` of default int16-quantized
-        query embeddings (requires ``store_int16_embeddings=True``)."""
+        """Read-only mapping ``{query_id: int16 ndarray}`` of default query embeddings."""
         return EmbeddingTable(self.conn, "queries", "int16")
 
     @property
     def query_embeddings_int16(self) -> EmbeddingTable:
-        """Read-only mapping ``{query_id: int16 ndarray}`` of int16-quantized
-        query embeddings (requires ``store_int16_embeddings=True``)."""
+        """Read-only mapping ``{query_id: int16 ndarray}`` of int16 query embeddings."""
         return EmbeddingTable(self.conn, "queries", "int16")
 
     @property
     def query_embeddings_float(self) -> EmbeddingTable:
-        """Read-only mapping ``{query_id: float32 ndarray}`` of full-precision
-        query embeddings (requires ``store_full_embeddings=True``)."""
+        """Read-only mapping ``{query_id: float32 ndarray}`` of float32 query embeddings."""
         return EmbeddingTable(self.conn, "queries", "float")
 
     @property
     def query_embeddings_binary(self) -> EmbeddingTable:
-        """Read-only mapping ``{query_id: uint8 ndarray}`` of binary-quantized
-        (packed-bit) query embeddings."""
+        """Read-only mapping ``{query_id: uint8 ndarray}`` of packed binary query embeddings."""
         return EmbeddingTable(self.conn, "queries", "binary")
 
     @property
     def query_embeddings_int8(self) -> EmbeddingTable:
-        """Read-only mapping ``{query_id: int8 ndarray}`` of int8-quantized
-        query embeddings (requires ``store_int8_embeddings=True``)."""
+        """Read-only mapping ``{query_id: int8 ndarray}`` of int8 query embeddings."""
         return EmbeddingTable(self.conn, "queries", "int8")
 
     @property
     def query_embeddings_int4(self) -> EmbeddingTable:
-        """Read-only mapping ``{query_id: uint8 ndarray}`` of packed int4-quantized
-        query embeddings (requires ``store_int4_embeddings=True``)."""
+        """Read-only mapping ``{query_id: uint8 ndarray}`` of packed int4 query embeddings."""
         return EmbeddingTable(self.conn, "queries", "int4")
 
     # -- indexing ------------------------------------------------------------
@@ -286,6 +256,8 @@ class Index:
             model=self._model,
             lexical_store=self._lexical,
             decode_payload=self._decode_payload,
+            in_batch=self._batch_depth > 0,
+            batch_lexical_queue=self._batch_lexical_updates,
         )
 
     def index_queries(
@@ -316,9 +288,45 @@ class Index:
             store_int16_embeddings=store_int16_embeddings,
             store_int4_embeddings=store_int4_embeddings,
             model=self._model,
-            lexical_store=self._lexical,
-            decode_payload=self._decode_payload,
+            in_batch=self._batch_depth > 0,
         )
+
+    @contextmanager
+    def batch(self):
+        """Group multiple indexing/metadata calls into one SQLite transaction and one Tantivy commit."""
+        self._batch_depth += 1
+        outermost = self._batch_depth == 1
+        try:
+            if outermost:
+                with self.conn:
+                    yield self
+            else:
+                yield self
+        except BaseException:
+            if outermost:
+                self._batch_lexical_updates.clear()
+            raise
+        else:
+            if outermost and self._batch_lexical_updates:
+                updates = list(self._batch_lexical_updates)
+                self._batch_lexical_updates.clear()
+                for existing_ids, text_batch, prev_version, new_version in updates:
+                    self._lexical.stage_batch(
+                        self.conn, self._decode_payload, existing_ids, text_batch, prev_version, new_version
+                    )
+                self._lexical.flush(self.conn, self._decode_payload)
+        finally:
+            self._batch_depth -= 1
+
+    @contextmanager
+    def warm_writer(self):
+        """Keep a reusable Tantivy writer open across commits (fast interleaved writes + lexical reads)."""
+        with self._lexical.warm_writer_session(self.conn, self._decode_payload):
+            yield self
+
+    def flush(self) -> None:
+        """Commit any buffered Tantivy writes immediately."""
+        self._lexical.flush(self.conn, self._decode_payload)
 
     def optimize_fts(self) -> None:
         """Merge Tantivy index segments after bulk edits. Run on a writable index."""
@@ -471,13 +479,16 @@ class Index:
         sync_fn = getattr(self.conn, "sync", None)
         if sync_fn is None:
             raise NotImplementedError("sync() is only supported on libsql connections")
+        self._lexical.flush(self.conn, self._decode_payload)
         sync_fn()
         # In-process replica sync may not bump PRAGMA data_version on the same handle.
         self._live_cache.clear()
         self._lexical.invalidate()
 
     def close(self) -> None:
-        if self._owns_conn:
-            self.conn.close()
-        self._live_cache.clear()
-        self._lexical.close()
+        try:
+            self._lexical.close(self.conn, self._decode_payload)
+        finally:
+            if self._owns_conn:
+                self.conn.close()
+            self._live_cache.clear()
