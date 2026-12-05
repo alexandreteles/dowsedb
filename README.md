@@ -201,7 +201,6 @@ IVF sidecar (`>= 4,096` docs) activates.
 | **dowsedb** | `int4` | 0.16 | 0.23 | 0.17 | 90.0% | 84.7% |
 | **dowsedb** | `int8` | 0.25 | 0.27 | 0.17 | 98.3% | 95.2% |
 | **dowsedb** | `int16` (exact / IVF) | 0.15 | 0.33 | 0.19 | 100.0% | 100.0% |
-| **dowsedb** | `int16` (`nprobe=16`) | — | 0.22 | 0.13 | — | — *(100.0% at 10×)* |
 | **dowsedb** | `float` (exact / IVF) | 0.15 | 0.32 | 0.19 | 100.0% | 100.0% |
 | **dowsedb** | `binary >> int16` (`rerank=True`) | 0.26 | 0.30 | 0.21 | 100.0% | 99.3% |
 | **dowsedb** | `binary >> float` | 0.25 | 0.29 | 0.21 | 100.0% | 99.3% |
@@ -215,7 +214,7 @@ IVF sidecar (`>= 4,096` docs) activates.
 | **scrydb 0.2.0** | `hybrid` (`binary >> float`) | 2.47 | 13.15 | 13.96 | — | — |
 | **ChromaDB 1.5.9** | `float` (HNSW cosine) | 0.59 | 0.69 | 0.30 | 100.0% | 100.0% |
 
-\*Original `scrydb 0.2.0` retrieved only `top_k` first-stage binary candidates before reranking (leaving Recall@10 equal to raw binary); `dowsedb` retrieves `rerank_depth=200` candidates, raising `binary >> int16` / `binary >> float` to 99.3% Recall@10 (98.5% at 10×). At 10×, `dowsedb` `int16` (exact and `nprobe=16`) and `float` all retain 100.0% Recall@10.
+\*Original `scrydb 0.2.0` retrieved only `top_k` first-stage binary candidates before reranking (leaving Recall@10 equal to raw binary); `dowsedb` retrieves `rerank_depth=200` candidates, raising `binary >> int16` / `binary >> float` to 99.3% Recall@10 (98.5% at 10×). For corpora with `>= 4,096` docs (10× above), passing `nprobe=16` on `dowsedb` `int16` lowers latency to **0.22 ms/q** single (**0.13 ms/q** batch) while retaining **100.0% Recall@10** (matching exact `int16` and `float` at 10×).
 
 **Indexing & storage (10×, 6,670 chunks, default settings):**
 
