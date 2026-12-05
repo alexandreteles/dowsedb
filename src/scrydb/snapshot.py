@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from .core import Index
 from .search.precision import PRECISIONS
+from .storage import analyzers as lexical_analyzers
 from .storage import lexical as lexical_store
 from .storage import sqlite as sqlite_store
 from .storage import vectors as vector_storage
@@ -41,12 +42,26 @@ class Snapshot(Index):
                     if dim is not None:
                         MATRIX_CLASSES[precision].read(frozen, dim, stage)
                 lexical_store.TantivyStore.build_snapshot(
-                    frozen, index._decode_payload, stage / "tantivy", threads=index._lexical._threads
+                    frozen,
+                    index._decode_payload,
+                    stage / "tantivy",
+                    config=index._lexical.config,
+                    custom_tokenizer=index._lexical.custom_tokenizer,
+                    threads=index._lexical._threads,
                 )
                 frozen.execute(f"PRAGMA application_id={SNAPSHOT_ID}")
             stage.rename(target)
 
-    def __init__(self, db_path: "str | Path", *, backend: str = "sqlite", **_ignored):
+    def __init__(
+        self,
+        db_path: "str | Path",
+        *,
+        backend: str = "sqlite",
+        language: "str | None" = None,
+        languages=None,
+        tokenizer=None,
+        **_ignored,
+    ):
         if db_path is None:
             raise TypeError("Snapshot.open() requires a directory path")
         self.db_path = Path(db_path).resolve()
@@ -62,7 +77,12 @@ class Snapshot(Index):
                 raise ValueError("Open a generation published by Snapshot.build()")
             self.conn.execute(f"PRAGMA mmap_size={db.stat().st_size}")
             self._open_vectors()
-            self._lexical = lexical_store.TantivyStore.open_readonly(self.db_path / "tantivy")
+            lexical_cfg, custom_tok = lexical_analyzers.resolve_lexical_config(
+                self.conn, language=language, languages=languages, tokenizer=tokenizer, readonly=True
+            )
+            self._lexical = lexical_store.TantivyStore.open_readonly(
+                self.db_path / "tantivy", config=lexical_cfg, custom_tokenizer=custom_tok
+            )
         except BaseException:
             self._mapped.clear()
             if self._lexical is not None:

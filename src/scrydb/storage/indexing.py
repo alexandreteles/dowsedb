@@ -46,6 +46,7 @@ def index_rows(
     decode_payload=None,
     in_batch: bool = False,
     batch_lexical_queue=None,
+    lang_field: "str | None" = "lang",
 ) -> None:
     """Ingest normalized rows into *table*, Tantivy (for documents), and vector tables."""
     precisions = ["binary"]
@@ -63,16 +64,21 @@ def index_rows(
     if limit is not None:
         rows = islice(rows, max(0, limit))
 
+    stored_lang_field = "" if not lang_field else str(lang_field)
     progress = tqdm(rows, desc=f"Indexing {table}", unit="rows", unit_scale=True, total=limit, delay=0.2)
     with progress:
-        records = index_records(progress, id_field, text_field, embedding_field, table == "queries")
+        records = index_records(
+            progress, id_field, text_field, embedding_field, table == "queries", lang_field=stored_lang_field or None
+        )
         # Repeated IDs take their last payload, text, and vector in each batch.
         first_batch = dict(islice(records, batch_size))
         if not first_batch:
             return
         peeked = next(records, _EOF)
         if peeked is _EOF:
-            lexical_update = _write_batch(conn, table, first_batch, precisions, text_field, model, in_batch=in_batch)
+            lexical_update = _write_batch(
+                conn, table, first_batch, precisions, text_field, stored_lang_field, model, in_batch=in_batch
+            )
             if lexical_update is not None and lexical_store is not None:
                 if in_batch and batch_lexical_queue is not None:
                     batch_lexical_queue.append(lexical_update)
@@ -86,7 +92,9 @@ def index_rows(
         with stream_ctx as feed_lexical:
             batch = first_batch
             while batch:
-                lexical_update = _write_batch(conn, table, batch, precisions, text_field, model, in_batch=in_batch)
+                lexical_update = _write_batch(
+                    conn, table, batch, precisions, text_field, stored_lang_field, model, in_batch=in_batch
+                )
                 if lexical_update is not None and lexical_store is not None:
                     if in_batch and batch_lexical_queue is not None:
                         batch_lexical_queue.append(lexical_update)
@@ -101,15 +109,16 @@ def _write_batch(
     batch: dict,
     precisions: "list[str]",
     text_field: str,
+    lang_field: str,
     model,
     *,
     in_batch: bool = False,
 ):
     payloads, texts, embeddings, pending = [], [], [], []
-    for item_id, (payload, text, vector) in batch.items():
+    for item_id, (payload, text, vector, doc_lang) in batch.items():
         if table == "documents":
-            payloads.append((item_id, payload, text_field))
-            texts.append((item_id, text))
+            payloads.append((item_id, payload, text_field, lang_field))
+            texts.append((item_id, text, doc_lang))
         else:
             payloads.append((item_id, payload))
         if vector is not None:
@@ -150,8 +159,9 @@ def _flush_payloads(
     existing = rowids_for_ids(conn, table, item_ids)
     if table == "documents":
         conn.executemany(
-            "INSERT INTO documents (id, payload, text_field) VALUES (?, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, text_field = excluded.text_field",
+            "INSERT INTO documents (id, payload, text_field, lang_field) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, "
+            "text_field = excluded.text_field, lang_field = excluded.lang_field",
             payload_batch,
         )
     else:

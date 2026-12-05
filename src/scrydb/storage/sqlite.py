@@ -158,8 +158,11 @@ def create_tables(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE TABLE IF NOT EXISTS documents "
         "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
-        "text_field TEXT NOT NULL DEFAULT 'text')"
+        "text_field TEXT NOT NULL DEFAULT 'text', lang_field TEXT NOT NULL DEFAULT 'lang')"
     )
+    doc_cols = {row[1] for row in conn.execute("PRAGMA table_info(documents)").fetchall()}
+    if "lang_field" not in doc_cols:
+        conn.execute("ALTER TABLE documents ADD COLUMN lang_field TEXT NOT NULL DEFAULT 'lang'")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS queries "
         "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
@@ -169,6 +172,26 @@ def create_tables(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT OR IGNORE INTO scry_meta (key, value) VALUES ('lexical_version', '0')")
     vectors.metadata(conn)
     conn.commit()
+
+
+def lexical_config(conn) -> "str | None":
+    if not table_exists(conn, "scry_meta"):
+        return None
+    row = conn.execute("SELECT value FROM scry_meta WHERE key = 'lexical_config'").fetchone()
+    return row[0] if row is not None else None
+
+
+def set_lexical_config(conn, config_json: str) -> None:
+    conn.execute(
+        "INSERT INTO scry_meta (key, value) VALUES ('lexical_config', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (config_json,),
+    )
+    conn.commit()
+
+
+def _has_lang_field_column(conn) -> bool:
+    return any(row[1] == "lang_field" for row in conn.execute("PRAGMA table_info(documents)").fetchall())
 
 
 def lexical_version(conn) -> int:
@@ -187,26 +210,40 @@ def bump_lexical_version(conn) -> int:
 
 
 def iter_document_texts(conn, decode_payload):
-    """Stream ``(doc_id, indexed_text)`` pairs from ``documents`` for Tantivy builds/rebuilds."""
+    """Stream ``(doc_id, indexed_text, doc_lang)`` tuples from ``documents`` for Tantivy builds/rebuilds."""
+    if _has_lang_field_column(conn):
+        cursor = conn.execute("SELECT id, payload, text_field, lang_field FROM documents")
+        for doc_id, payload, field, lang_field in iter_cursor(cursor):
+            decoded = decode_payload(payload)
+            value = decoded.get(field)
+            lang_value = decoded.get(lang_field) if lang_field else None
+            yield doc_id, "" if value is None else str(value), None if lang_value is None else str(lang_value)
+        return
     cursor = conn.execute("SELECT id, payload, text_field FROM documents")
     for doc_id, payload, field in iter_cursor(cursor):
         value = decode_payload(payload).get(field)
-        yield doc_id, "" if value is None else str(value)
+        yield doc_id, "" if value is None else str(value), None
 
 
-def document_texts_for_ids(conn, doc_ids: "list[str]", decode_payload) -> "dict[str, tuple[dict, str]]":
-    """Fetch decoded ``(payload_dict, indexed_text)`` for *doc_ids*."""
-    result: dict[str, tuple[dict, str]] = {}
+def document_texts_for_ids(conn, doc_ids: "list[str]", decode_payload) -> "dict[str, tuple[dict, str, str | None]]":
+    """Fetch decoded ``(payload_dict, indexed_text, doc_lang)`` for *doc_ids*."""
+    result: dict[str, tuple[dict, str, "str | None"]] = {}
     unique_ids = list(dict.fromkeys(doc_ids))
+    has_lang = _has_lang_field_column(conn)
+    select = "SELECT id, payload, text_field, lang_field FROM documents" if has_lang else "SELECT id, payload, text_field FROM documents"
     for group in chunks(unique_ids):
         placeholders = ",".join("?" for _ in group)
-        rows = conn.execute(
-            f"SELECT id, payload, text_field FROM documents WHERE id IN ({placeholders})", group
-        ).fetchall()
-        for doc_id, payload, field in rows:
+        rows = conn.execute(f"{select} WHERE id IN ({placeholders})", group).fetchall()
+        for row in rows:
+            if has_lang:
+                doc_id, payload, field, lang_field = row
+            else:
+                doc_id, payload, field = row
+                lang_field = None
             decoded = decode_payload(payload)
             value = decoded.get(field)
-            result[doc_id] = (decoded, "" if value is None else str(value))
+            lang_value = decoded.get(lang_field) if lang_field else None
+            result[doc_id] = (decoded, "" if value is None else str(value), None if lang_value is None else str(lang_value))
     return result
 
 
