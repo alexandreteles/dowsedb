@@ -184,6 +184,49 @@ with Index.open(
 In the CLI, pass `--backend libsql` (with optional `--sync-url` / `--auth-token`
 or `DOWSEDB_BACKEND` / `DOWSEDB_SYNC_URL` / `DOWSEDB_AUTH_TOKEN`).
 
+## Benchmarks
+
+Benchmarked on [`sgoel9/paul_graham_essays`](https://huggingface.co/datasets/sgoel9/paul_graham_essays)
+(215 essays chunked into **667** long semantic chunks with [Chonkie](https://github.com/chonkie-inc/chonkie)
+`SemanticChunker(chunk_size=4096)` — median 997, max 2,725 tokens; 60 queries)
+embedded with [`ibm-granite/granite-embedding-small-english-r2`](https://huggingface.co/ibm-granite/granite-embedding-small-english-r2)
+(384-dim, 8,192-token context) on a 6-core Intel Core 5 320 (Linux, Python 3.14, `top_k=10`).
+Recall is measured against exact `float64` cosine similarity on the authentic **1× (667 chunks)**
+corpus; latency is reported at both **1×** and **10× (6,670 chunks)** where `dowsedb`'s automatic
+IVF sidecar (`>= 4,096` docs) activates.
+
+| Engine | Mode / Precision | 1× Single (ms/q) | 10× Single (ms/q) | 10× Batch (ms/q) | Recall@1 (1×) | Recall@10 (1×) |
+|---|---|---:|---:|---:|---:|---:|
+| **dowsedb** | `binary` | 0.12 | 0.13 | 0.10 | 60.0% | 59.5% |
+| **dowsedb** | `int4` | 0.16 | 0.23 | 0.17 | 90.0% | 84.7% |
+| **dowsedb** | `int8` | 0.25 | 0.27 | 0.17 | 98.3% | 95.2% |
+| **dowsedb** | `int16` (exact / IVF) | 0.15 | 0.33 | 0.19 | 100.0% | 100.0% |
+| **dowsedb** | `int16` (`nprobe=16`) | — | 0.22 | 0.13 | — | — *(100.0% at 10×)* |
+| **dowsedb** | `float` (exact / IVF) | 0.15 | 0.32 | 0.19 | 100.0% | 100.0% |
+| **dowsedb** | `binary >> int16` (`rerank=True`) | 0.26 | 0.30 | 0.21 | 100.0% | 99.3% |
+| **dowsedb** | `binary >> float` | 0.25 | 0.29 | 0.21 | 100.0% | 99.3% |
+| **dowsedb** | `lexical` (Tantivy) | 0.18 | 0.25 | 0.26 | — | — |
+| **dowsedb** | `hybrid` (`binary >> int16`) | 0.57 | 0.77 | 0.76 | — | — |
+| **scrydb 0.2.0** | `binary` (`sqlite-vec`) | 0.19 | 0.29 | 0.34 | 60.0% | 58.8% |
+| **scrydb 0.2.0** | `int8` (`sqlite-vec`) | 0.48 | 3.17 | 3.24 | 88.3% | 91.5% |
+| **scrydb 0.2.0** | `float` (`sqlite-vec`) | 0.48 | 3.08 | 3.14 | 100.0% | 100.0% |
+| **scrydb 0.2.0** | `binary >> float`\* | 0.43 | 1.82 | 1.89 | 95.0% | 58.8% |
+| **scrydb 0.2.0** | `lexical` (FTS5) | 1.41 | 10.02 | 10.71 | — | — |
+| **scrydb 0.2.0** | `hybrid` (`binary >> float`) | 2.47 | 13.15 | 13.96 | — | — |
+| **ChromaDB 1.5.9** | `float` (HNSW cosine) | 0.59 | 0.69 | 0.30 | 100.0% | 100.0% |
+
+\*Original `scrydb 0.2.0` retrieved only `top_k` first-stage binary candidates before reranking (leaving Recall@10 equal to raw binary); `dowsedb` retrieves `rerank_depth=200` candidates, raising `binary >> int16` / `binary >> float` to 99.3% Recall@10 (98.5% at 10×). At 10×, `dowsedb` `int16` (exact and `nprobe=16`) and `float` all retain 100.0% Recall@10.
+
+**Indexing & storage (10×, 6,670 chunks, default settings):**
+
+| Engine | Bulk Index | `optimize()` (Tantivy + IVF) | Syncable DB | Rebuildable Sidecar |
+|---|---:|---:|---:|---:|
+| **dowsedb** (`binary` + `int16` + Tantivy) | 615 ms | 169 ms | 39.3 MB | 19.9 MB (`.dowse/`) |
+| **scrydb 0.2.0** (`binary` + `float` + FTS5) | 753 ms | — | 92.7 MB | — |
+| **ChromaDB 1.5.9** (`float32` HNSW) | 5,945 ms | — | 188.9 MB | — |
+
+On the 6,670-chunk IVF index, a live 1-document upsert followed immediately by an exact `int16` search completes in **1.12 ms** via `dowsedb`'s in-memory delta overlay (no IVF rebuild).
+
 ## Installing
 
 ```bash
