@@ -11,7 +11,7 @@ from operator import itemgetter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import _storage
+from . import vectors as _storage
 
 VERSION = 1
 SNAPSHOT_ID = 0x53435253  # SCRS

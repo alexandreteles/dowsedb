@@ -6,9 +6,10 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ._matrix import MATRIX_CLASSES
-from ._migration import SNAPSHOT_ID
-from .core import Index, _PRECISIONS
+from .core import Index
+from .search.precision import PRECISIONS
+from .storage.migration import SNAPSHOT_ID
+from .vector.matrix import MATRIX_CLASSES
 
 
 class Snapshot(Index):
@@ -33,7 +34,7 @@ class Snapshot(Index):
                 index.conn.backup(copy)
             with Index.open(db) as frozen, frozen.conn:
                 frozen.conn.execute("PRAGMA journal_mode=DELETE")
-                for precision in _PRECISIONS:
+                for precision in PRECISIONS:
                     dim = frozen._dimension(f"vec_documents_{precision}")
                     if dim is not None:
                         MATRIX_CLASSES[precision].read(frozen.conn, dim, stage)
@@ -57,7 +58,7 @@ class Snapshot(Index):
             raise
 
     def _open_vectors(self) -> None:
-        for precision in _PRECISIONS:
+        for precision in PRECISIONS:
             dim = self._dimension(f"vec_documents_{precision}")
             if dim is not None:
                 self._mapped[precision] = MATRIX_CLASSES[precision].open(self.db_path, dim)

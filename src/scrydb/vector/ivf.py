@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from ._ivf_build import IVF_MIN_DOCS, build_ivf_files
-from ._ivf_search import (
+from .ivf_build import IVF_MIN_DOCS, build_ivf_files
+from .ivf_search import (
     approx_search_batch_parallel,
     approx_search_one_serial,
     centroid_similarities,
@@ -16,8 +16,8 @@ from ._ivf_search import (
     seed_batch_masks_serial,
     select_approx_candidates,
 )
-from ._packed import collect_hit_candidates, packed_batch_hit_blocks, packed_hit_blocks, score_selected_blocks
-from ._parallel import parallel_enabled
+from .packed import collect_hit_candidates, packed_batch_hit_blocks, packed_hit_blocks, score_selected_blocks
+from .parallel import parallel_enabled
 
 __all__ = ["IVF_MIN_DOCS", "IVFIndex"]
 

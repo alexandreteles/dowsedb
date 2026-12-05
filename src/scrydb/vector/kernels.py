@@ -6,11 +6,11 @@ import heapq
 import numpy as np
 from numba import njit, prange
 
-from ._hamming import hamming_batch as _hamming_batch_impl
-from ._hamming import hamming_selected
-from ._hamming import hamming_topk as _hamming_topk_impl
-from ._packed import PACKED_ROWS, packed_scores
-from ._parallel import available_cores, parallel_enabled
+from .hamming import hamming_batch as _hamming_batch_impl
+from .hamming import hamming_selected
+from .hamming import hamming_topk as _hamming_topk_impl
+from .packed import PACKED_ROWS, packed_scores
+from .parallel import available_cores, parallel_enabled
 
 __all__ = [
     "PACKED_ROWS",

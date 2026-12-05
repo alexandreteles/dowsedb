@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from ._ivf import IVF_MIN_DOCS, IVFIndex
-from ._numba import (
+from .ivf import IVF_MIN_DOCS, IVFIndex
+from .kernels import (
     PACKED_ROWS,
     cosine_similarities,
     dot_rows_scaled,

@@ -25,7 +25,7 @@ Releases are tag-driven (`v*` → PyPI via trusted publishing); the workflow har
 
 ## Architecture
 
-Core modules: `src/scrydb/core.py` (public API & query pipeline), `src/scrydb/snapshot.py` (read-only mapped generations), `src/scrydb/_matrix.py` + `src/scrydb/_numba.py` (exact binary/int8/float vector search), `src/scrydb/_storage.py` (vector tables & live cache), `src/scrydb/_migration.py` (layout migration to `user_version = 1`), `src/scrydb/cli.py` (thin argparse wrapper), and `src/scrydb/__init__.py` (re-exports `Index`, `Run`, `SearchResult`, `SentenceEmbedding`, `Snapshot`, `MigrationRequiredError`).
+Core packages and modules: `src/scrydb/core.py` (`Index` public facade), `src/scrydb/models.py` (`SearchResult`, `Run`, `SentenceEmbedding`), `src/scrydb/snapshot.py` (`Snapshot` read-only mapped generations), `src/scrydb/storage/` (`sqlite.py`, `tables.py`, `vectors.py`, `indexing.py`, `migration.py`), `src/scrydb/search/` (`precision.py`, `lexical.py`, `queries.py`, `pipeline.py`), `src/scrydb/vector/` (`parallel.py`, `kernels.py`, `packed.py`, `hamming.py`, `ivf.py`, `ivf_build.py`, `ivf_search.py`, `matrix.py`), `src/scrydb/cli.py` (thin argparse wrapper), and `src/scrydb/__init__.py` (re-exports `Index`, `Run`, `SearchResult`, `SentenceEmbedding`, `Snapshot`, `MigrationRequiredError`).
 
 ### The precision abstraction
 

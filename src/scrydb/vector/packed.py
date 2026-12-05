@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 from numba import njit, prange
 
-from ._parallel import parallel_enabled
+from .parallel import parallel_enabled
 
 PACKED_ROWS = 64
 
