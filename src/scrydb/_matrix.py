@@ -76,22 +76,30 @@ def _pack_float(rows, norms, directory, budget):
     return (packed, scales), None
 
 
-def _prepare_query(query_arr):
-    q64 = np.asarray(query_arr, dtype=np.float64)
-    norm = float(np.sqrt(np.dot(q64, q64)))
+def _prepare_query(query_array):
+    query_f64 = np.asarray(query_array, dtype=np.float64)
+    norm = float(np.sqrt(np.dot(query_f64, query_f64)))
     if norm == 0.0 or not np.isfinite(norm):
         return None
-    return q64, norm, q64 / norm
+    return query_f64, norm, query_f64 / norm
 
 
-def _merge_topk(prev_pos, prev_scores, cand_pos, cand_scores, k):
-    valid = np.isfinite(cand_scores)
+def _merge_topk(prev_positions, prev_scores, candidate_positions, candidate_scores, limit):
+    valid = np.isfinite(candidate_scores)
     if not valid.any():
-        return prev_pos, prev_scores
-    pos = np.concatenate((prev_pos, cand_pos[valid])) if len(prev_pos) else cand_pos[valid]
-    scores = np.concatenate((prev_scores, cand_scores[valid])) if len(prev_scores) else cand_scores[valid]
-    order = np.lexsort((pos, -scores))[:k]
-    return pos[order], scores[order]
+        return prev_positions, prev_scores
+    positions = (
+        np.concatenate((prev_positions, candidate_positions[valid]))
+        if len(prev_positions)
+        else candidate_positions[valid]
+    )
+    scores = (
+        np.concatenate((prev_scores, candidate_scores[valid]))
+        if len(prev_scores)
+        else candidate_scores[valid]
+    )
+    order = np.lexsort((positions, -scores))[:limit]
+    return positions[order], scores[order]
 
 
 class _VectorMatrix:
@@ -261,87 +269,93 @@ class _CosineMatrix(_VectorMatrix):
                     packed = (_open_array(directory / "float-i8.npy"), np.load(scales_path))
         return cls(keys, rows, norms, packed, ivf)
 
-    def _exact_topk(self, candidates, q64, q_norm: float, k: int):
-        exact = cosine_similarities(self.rows, self.norms, q64, q_norm, candidates)
-        top = winners(exact, k)
-        chosen = exact[top]
-        valid = np.isfinite(chosen)
-        top = top[valid]
-        chosen = chosen[valid]
-        pos = top if candidates is None else candidates[top]
-        return self.keys[pos].tolist(), chosen.tolist()
+    def _exact_topk(self, candidates, query_f64, query_norm: float, limit: int):
+        exact_scores = cosine_similarities(self.rows, self.norms, query_f64, query_norm, candidates)
+        top_indices = winners(exact_scores, limit)
+        chosen_scores = exact_scores[top_indices]
+        valid = np.isfinite(chosen_scores)
+        top_indices = top_indices[valid]
+        chosen_scores = chosen_scores[valid]
+        positions = top_indices if candidates is None else candidates[top_indices]
+        return self.keys[positions].tolist(), chosen_scores.tolist()
 
-    def _packed_search_one(self, q64, q_norm: float, q_unit, k: int):
-        codes, scales = self.packed
-        scaled = (q_unit * scales.astype(np.float64)).astype(np.float32)
-        estimates = packed_scores(codes, scaled)[:len(self.rows)]
-        top_idx = winners(estimates, k)
-        tau = float(cosine_similarities(self.rows, self.norms, q64, q_norm, top_idx).min())
+    def _packed_search_one(self, query_f64, query_norm: float, unit_query, limit: int):
+        packed_blocks, scales = self.packed
+        scaled_query = (unit_query * scales.astype(np.float64)).astype(np.float32)
+        estimates = packed_scores(packed_blocks, scaled_query)[:len(self.rows)]
+        top_indices = winners(estimates, limit)
+        lower_bound = float(cosine_similarities(self.rows, self.norms, query_f64, query_norm, top_indices).min())
         # Exact top-k gives a true lower bound, so quantization error applies only on the candidate side.
-        margin = 0.5 * np.abs(scaled).sum(dtype=np.float64) + (len(scaled) + 8) * _F32_EPS
-        cutoff = np.nextafter(np.float32(tau - margin), np.float32(-np.inf))
+        error_margin = 0.5 * np.abs(scaled_query).sum(dtype=np.float64) + (len(scaled_query) + 8) * _F32_EPS
+        cutoff = np.nextafter(np.float32(lower_bound - error_margin), np.float32(-np.inf))
         candidates = np.flatnonzero(estimates >= cutoff)
-        return self._exact_topk(candidates, q64, q_norm, k)
+        return self._exact_topk(candidates, query_f64, query_norm, limit)
 
-    def _scan_one(self, q64, q_norm: float, q_unit, k: int, nprobe: "int | None" = None):
-        if len(self.rows) <= k or not self.safe_f32:
-            return self._exact_topk(None, q64, q_norm, k)
+    def _scan_one(self, query_f64, query_norm: float, unit_query, limit: int, nprobe: "int | None" = None):
+        if len(self.rows) <= limit or not self.safe_f32:
+            return self._exact_topk(None, query_f64, query_norm, limit)
         if self.ivf is not None:
             if nprobe is not None:
-                cands = self.ivf.candidates_approx_one(self.rows, self.norms, q64, q_norm, q_unit, k, nprobe)
+                candidates = self.ivf.candidates_approx_one(
+                    self.rows, self.norms, query_f64, query_norm, unit_query, limit, nprobe
+                )
             else:
-                cands = self.ivf.candidates_exact_one(self.rows, self.norms, q64, q_norm, q_unit, k)
-            return self._exact_topk(cands, q64, q_norm, k)
+                candidates = self.ivf.candidates_exact_one(
+                    self.rows, self.norms, query_f64, query_norm, unit_query, limit
+                )
+            return self._exact_topk(candidates, query_f64, query_norm, limit)
         if self.packed is not None:
-            return self._packed_search_one(q64, q_norm, q_unit, k)
-        approx = dot_rows_scaled(self.rows, self.inv_norms_f32, q_unit.astype(np.float32))
-        top_idx = winners(approx, k)
-        kth = approx[top_idx[-1]]
-        if not np.isfinite(kth):
-            candidates = np.flatnonzero(np.isfinite(approx))
+            return self._packed_search_one(query_f64, query_norm, unit_query, limit)
+        approx_scores = dot_rows_scaled(self.rows, self.inv_norms_f32, unit_query.astype(np.float32))
+        top_indices = winners(approx_scores, limit)
+        kth_score = approx_scores[top_indices[-1]]
+        if not np.isfinite(kth_score):
+            candidates = np.flatnonzero(np.isfinite(approx_scores))
         else:
-            tol = (len(q_unit) + 8) * _F32_EPS
-            cutoff = np.nextafter(np.float32(kth - tol), np.float32(-np.inf))
-            candidates = np.flatnonzero(approx >= cutoff)
-        return self._exact_topk(candidates, q64, q_norm, k)
+            tolerance = (len(unit_query) + 8) * _F32_EPS
+            cutoff = np.nextafter(np.float32(kth_score - tolerance), np.float32(-np.inf))
+            candidates = np.flatnonzero(approx_scores >= cutoff)
+        return self._exact_topk(candidates, query_f64, query_norm, limit)
 
     @staticmethod
-    def _window_candidates(row_s, best_scores, k: int, tol: float):
-        if len(best_scores) == k:
-            thresh = np.float32(best_scores[-1])
+    def _window_candidates(window_scores, best_scores, limit: int, tolerance: float):
+        if len(best_scores) == limit:
+            threshold = np.float32(best_scores[-1])
         else:
-            top_w = winners(row_s, min(k, len(row_s)))
-            thresh = row_s[top_w[-1]]
-        if not np.isfinite(thresh):
-            return np.flatnonzero(np.isfinite(row_s))
-        cutoff = np.nextafter(np.float32(thresh - tol), np.float32(-np.inf))
-        return np.flatnonzero(row_s >= cutoff)
+            top_window = winners(window_scores, min(limit, len(window_scores)))
+            threshold = window_scores[top_window[-1]]
+        if not np.isfinite(threshold):
+            return np.flatnonzero(np.isfinite(window_scores))
+        cutoff = np.nextafter(np.float32(threshold - tolerance), np.float32(-np.inf))
+        return np.flatnonzero(window_scores >= cutoff)
 
-    def _batch_sgemms(self, prepared, k: int, budget: int):
-        n, n_q, dim = len(self.rows), len(prepared), len(prepared[0][0])
-        tol = (dim + 8) * _F32_EPS
-        q_f32 = np.stack([q_unit.astype(np.float32) for _, _, q_unit in prepared])
-        best_pos = [np.empty(0, dtype=np.intp) for _ in range(n_q)]
-        best_scores = [np.empty(0, dtype=np.float64) for _ in range(n_q)]
-        width = max(1, max(_MIN_WINDOW_BUDGET, budget) // (4 * n_q + dim * 4 + 16))
-        for start in range(0, n, width):
-            stop = min(n, start + width)
-            rows_w = self.rows[start:stop]
-            rows_f32 = rows_w if self._DTYPE == np.float32 else rows_w.astype(np.float32)
-            inv_w = self.inv_norms_f32[start:stop]
-            scores_w = (q_f32 @ rows_f32.T) * inv_w
-            if not np.all(inv_w > 0.0):
-                scores_w[:, inv_w == 0.0] = np.float32(-np.inf)
-            for qi in range(n_q):
-                local = self._window_candidates(scores_w[qi], best_scores[qi], k, tol)
-                if len(local):
-                    cands = start + local
-                    q64, q_norm, _ = prepared[qi]
-                    exact = cosine_similarities(self.rows, self.norms, q64, q_norm, cands)
-                    best_pos[qi], best_scores[qi] = _merge_topk(
-                        best_pos[qi], best_scores[qi], cands, exact, k
+    def _batch_sgemms(self, prepared_queries, limit: int, budget: int):
+        row_count = len(self.rows)
+        query_count = len(prepared_queries)
+        dimension_count = len(prepared_queries[0][0])
+        tolerance = (dimension_count + 8) * _F32_EPS
+        queries_f32 = np.stack([unit_query.astype(np.float32) for _, _, unit_query in prepared_queries])
+        best_positions = [np.empty(0, dtype=np.intp) for _ in range(query_count)]
+        best_scores = [np.empty(0, dtype=np.float64) for _ in range(query_count)]
+        window_width = max(1, max(_MIN_WINDOW_BUDGET, budget) // (4 * query_count + dimension_count * 4 + 16))
+        for start in range(0, row_count, window_width):
+            stop = min(row_count, start + window_width)
+            window_rows = self.rows[start:stop]
+            window_f32 = window_rows if self._DTYPE == np.float32 else window_rows.astype(np.float32)
+            window_inv_norms = self.inv_norms_f32[start:stop]
+            window_scores = (queries_f32 @ window_f32.T) * window_inv_norms
+            if not np.all(window_inv_norms > 0.0):
+                window_scores[:, window_inv_norms == 0.0] = np.float32(-np.inf)
+            for query_index in range(query_count):
+                local_hits = self._window_candidates(window_scores[query_index], best_scores[query_index], limit, tolerance)
+                if len(local_hits):
+                    candidates = start + local_hits
+                    query_f64, query_norm, _ = prepared_queries[query_index]
+                    exact_scores = cosine_similarities(self.rows, self.norms, query_f64, query_norm, candidates)
+                    best_positions[query_index], best_scores[query_index] = _merge_topk(
+                        best_positions[query_index], best_scores[query_index], candidates, exact_scores, limit
                     )
-        return [(self.keys[p].tolist(), s.tolist()) for p, s in zip(best_pos, best_scores)]
+        return [(self.keys[pos].tolist(), sc.tolist()) for pos, sc in zip(best_positions, best_scores)]
 
     def _use_batch_sgemm(self, n_valid: int, k: int) -> bool:
         if n_valid <= 1 or not self.safe_f32 or len(self.rows) <= k:
