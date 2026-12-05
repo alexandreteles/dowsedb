@@ -67,10 +67,21 @@ def _print_results(results) -> None:
     print(json.dumps([_result_to_dict(r) for r in results], ensure_ascii=False, indent=2, default=str))
 
 
-def _open_index(db: str, model_name: "str | None") -> Index:
-    index = Index.open(db)
-    if model_name:
-        index.add_model(SentenceEmbedding(model_name=model_name))
+def _open_index(args: argparse.Namespace, *, attach_model: bool = True) -> Index:
+    connect_kwargs: dict[str, str] = {}
+    if args.sync_url:
+        if args.backend != "libsql":
+            raise SystemExit("scrydb: --sync-url requires --backend libsql")
+        connect_kwargs["sync_url"] = args.sync_url
+    if args.auth_token is not None:
+        if args.backend != "libsql":
+            raise SystemExit("scrydb: --auth-token requires --backend libsql")
+        connect_kwargs["auth_token"] = args.auth_token
+    index = Index.open(args.db, backend=args.backend, **connect_kwargs)
+    if args.sync_url:
+        index.sync()
+    if attach_model and getattr(args, "model", None):
+        index.add_model(SentenceEmbedding(model_name=args.model))
     return index
 
 
@@ -99,13 +110,13 @@ def cmd_index(args: argparse.Namespace) -> int:
     if not args.documents and not args.queries:
         print("scrydb index: nothing to do -- pass --documents and/or --queries", file=sys.stderr)
         return 1
-    with _open_index(args.db, args.model) as index:
+    with _open_index(args) as index:
         _index_files(index, args, args.documents, args.queries)
     return 0
 
 
 def cmd_optimize(args: argparse.Namespace) -> int:
-    with Index.open(args.db) as index:
+    with _open_index(args, attach_model=False) as index:
         index.optimize_fts()
     return 0
 
@@ -119,14 +130,14 @@ def _search_options(args: argparse.Namespace) -> dict:
 
 
 def cmd_search(args: argparse.Namespace) -> int:
-    with _open_index(args.db, args.model) as index:
+    with _open_index(args) as index:
         results = index.search(args.query, **_search_options(args))
         _print_results(results)
     return 0
 
 
 def cmd_batch_search(args: argparse.Namespace) -> int:
-    with _open_index(args.db, args.model) as index:
+    with _open_index(args) as index:
         run = _run_batch_search(index, args)
     return 0 if run is not None else 1
 
@@ -158,7 +169,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
     documents = args.documents if args.documents and Path(args.documents).is_file() else None
     queries = args.queries if args.queries and Path(args.queries).is_file() else None
 
-    with _open_index(args.db, args.model) as index:
+    with _open_index(args) as index:
         _index_files(index, args, documents, queries)
 
         if args.query:
@@ -188,6 +199,19 @@ def _add_db_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--db", default=_env("SCRYDB_DB", "index.db"),
         help="Path to the SQLite index file (env: SCRYDB_DB; default: %(default)s)",
+    )
+    parser.add_argument(
+        "--backend", choices=["sqlite", "libsql"], default=_env("SCRYDB_BACKEND", "sqlite"),
+        help="Database backend (env: SCRYDB_BACKEND; default: %(default)s)",
+    )
+    parser.add_argument(
+        "--sync-url", default=_env("SCRYDB_SYNC_URL"),
+        help="Remote Turso/libSQL URL for embedded replica sync; requires --backend libsql "
+             "(env: SCRYDB_SYNC_URL)",
+    )
+    parser.add_argument(
+        "--auth-token", default=_env("SCRYDB_AUTH_TOKEN"),
+        help="Auth token for --sync-url; requires --backend libsql (env: SCRYDB_AUTH_TOKEN)",
     )
 
 

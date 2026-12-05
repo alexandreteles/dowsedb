@@ -12,7 +12,7 @@ from tqdm import tqdm
 
 from ..search.precision import PRECISIONS
 from . import vectors as vector_storage
-from .sqlite import rowids_for_ids, savepoint, store_query_text_field, table_exists
+from .sqlite import rowids_for_ids, savepoint, store_query_text_field, table_exists, total_changes
 from .tables import index_records
 
 
@@ -104,11 +104,11 @@ def _flush_payloads(
         if existing:
             conn.executemany(
                 "DELETE FROM documents_fts WHERE rowid = ?",
-                ((rowid,) for rowid in existing.values()),
+                [(rowid,) for rowid in existing.values()],
             )
         conn.executemany(
             "INSERT INTO documents_fts (rowid, id, text) VALUES (?, ?, ?)",
-            ((id_rowids[doc_id], doc_id, text) for doc_id, text in text_batch),
+            [(id_rowids[doc_id], doc_id, text) for doc_id, text in text_batch],
         )
     return id_rowids, list(existing.values())
 
@@ -134,16 +134,16 @@ def _flush_vector_embeddings(
     for precision in precisions:
         target_table = f"vec_{table}_{precision}"
         vector_storage.ensure_vector_table(conn, target_table, precision, dim)
-        rows = ((id_rowids[item_id], vector_storage.encode(vector, precision)) for item_id, vector in embedding_batch)
+        rows = [(id_rowids[item_id], vector_storage.encode(vector, precision)) for item_id, vector in embedding_batch]
         conn.executemany(f"INSERT INTO {target_table}(rowid,embedding) VALUES (?,?)", rows)
 
 
 def optimize_fts(conn: sqlite3.Connection, live_cache: vector_storage.LiveCache) -> None:
     """Merge FTS5 index segments without invalidating cached vector matrices."""
-    changes_before = conn.total_changes
+    changes_before = total_changes(conn)
     with savepoint(conn):
         conn.execute("INSERT INTO documents_fts(documents_fts) VALUES ('optimize')")
-    live_cache.ignored_changes += conn.total_changes - changes_before
+    live_cache.ignored_changes += total_changes(conn) - changes_before
 
 
 def update_metadata(
@@ -158,7 +158,7 @@ def update_metadata(
 ) -> None:
     """Patch top-level document fields in one transaction, preserving indexed text and vectors."""
     protected_fields = {id_field, text_field, embedding_field}
-    changes_before = conn.total_changes
+    changes_before = total_changes(conn)
     with savepoint(conn):
         for doc_id, patch in updates.items():
             if not isinstance(patch, Mapping) or protected_fields.intersection(patch):
@@ -172,4 +172,4 @@ def update_metadata(
                 "UPDATE documents SET payload=? WHERE id=?",
                 (json.dumps(payload, ensure_ascii=False), doc_id),
             )
-    live_cache.ignored_changes += conn.total_changes - changes_before
+    live_cache.ignored_changes += total_changes(conn) - changes_before

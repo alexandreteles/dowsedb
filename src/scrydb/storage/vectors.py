@@ -82,8 +82,10 @@ class LiveCache:
         self.ignored_changes = 0
 
     def _stamp(self, conn) -> tuple[int, int]:
-        data_version, = conn.execute("PRAGMA data_version").fetchone()
-        return data_version, conn.total_changes - self.ignored_changes
+        from .sqlite import connection_stamp
+
+        data_version, changes = connection_stamp(conn)
+        return data_version, changes - self.ignored_changes
 
     def get(self, conn, precision: str, dim: int):
         stamp = self._stamp(conn)

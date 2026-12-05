@@ -155,7 +155,7 @@ def materialize_results(
     for group in chunks(doc_ids):
         placeholders = ",".join("?" for _ in group)
         payloads.update(
-            conn.execute(f"SELECT id, payload FROM documents WHERE id IN ({placeholders})", group)
+            conn.execute(f"SELECT id, payload FROM documents WHERE id IN ({placeholders})", group).fetchall()
         )
     return [
         SearchResult(id=doc_id, document=decode_payload(payloads[doc_id]), **extra)

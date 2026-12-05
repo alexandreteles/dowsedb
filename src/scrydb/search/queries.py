@@ -57,7 +57,7 @@ def _fetch_query_blobs(conn: sqlite3.Connection, query_ids, precision: str, stor
             f"SELECT d.id, v.embedding FROM vec_queries_{precision} v "
             f"JOIN queries d ON d.rowid = v.rowid WHERE d.id IN ({placeholders})",
             group,
-        )
+        ).fetchall()
         for query_id, blob in rows:
             stored[query_id][precision] = blob
 

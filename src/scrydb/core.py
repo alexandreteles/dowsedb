@@ -3,7 +3,10 @@ scrydb — lexical, semantic, and hybrid search built on SQLite.
 
 Public surface
 --------------
-    Index.open(path)                      -- open/create an index
+    Index.open(path)                      -- open/create an index (pass
+                                              backend="libsql" or conn=...
+                                              for opt-in libSQL / Turso replicas)
+    index.sync()                          -- pull latest state on a libSQL replica
     index.add_model(model)                -- opt in to dense search
     index.index_documents(source, ...)    -- index a JSONL path or any
                                               iterable of dict-like rows
@@ -49,7 +52,6 @@ precomputed embeddings are indexed/searched).
 from __future__ import annotations
 
 import json
-import sqlite3
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -81,14 +83,32 @@ class Index:
 
     _decode_payload = staticmethod(sqlite_store.json_decoder())
 
-    def __init__(self, db_path: "str | Path" = "idx.db"):
-        self.db_path = db_path
-        self.conn = sqlite3.connect(db_path)
+    def __init__(
+        self,
+        db_path: "str | Path | None" = None,
+        *,
+        backend: str = "sqlite",
+        conn=None,
+        **connect_kwargs,
+    ):
+        if conn is not None:
+            if backend not in sqlite_store.BACKENDS:
+                raise ValueError(f"Unknown backend {backend!r}; expected one of {sqlite_store.BACKENDS}")
+            if connect_kwargs:
+                raise ValueError("Cannot pass connection options alongside an existing conn")
+            self.db_path = db_path
+            self.conn = conn
+            self._owns_conn = False
+        else:
+            self.db_path = "idx.db" if db_path is None else db_path
+            self.conn = sqlite_store.connect(self.db_path, backend=backend, **connect_kwargs)
+            self._owns_conn = True
         try:
             self._configure()
             sqlite_store.create_tables(self.conn)
         except BaseException:
-            self.conn.close()
+            if self._owns_conn:
+                self.conn.close()
             raise
 
     def _configure(self) -> None:
@@ -99,12 +119,24 @@ class Index:
     @classmethod
     def open(
         cls,
-        db_path: "str | Path" = "idx.db",
+        db_path: "str | Path | None" = None,
         *,
         fast_json: bool = True,
+        backend: str = "sqlite",
+        conn=None,
+        **connect_kwargs,
     ) -> "Index":
-        """Open or create an index. Use fast_json=False for the standard JSON decoder."""
-        index = cls(db_path=db_path)
+        """Open or create an index.
+
+        Use ``fast_json=False`` for the standard JSON decoder, ``backend="libsql"``
+        (with optional ``libsql.connect`` keyword arguments such as ``sync_url``
+        and ``auth_token``) for opt-in libSQL / Turso embedded replicas, or pass
+        a pre-opened DB-API connection via ``conn``.
+        """
+        kwargs = dict(backend=backend, **connect_kwargs)
+        if conn is not None:
+            kwargs["conn"] = conn
+        index = cls(db_path=db_path, **kwargs)
         if not fast_json:
             index._decode_payload = json.loads
         return index
@@ -433,6 +465,16 @@ class Index:
     def _matrix(self, precision: str, dim: int):
         return self._live_cache.get(self.conn, precision, dim)
 
+    def sync(self) -> None:
+        """Synchronize a libSQL embedded replica with its remote primary and refresh cached vectors."""
+        sync_fn = getattr(self.conn, "sync", None)
+        if sync_fn is None:
+            raise NotImplementedError("sync() is only supported on libsql connections")
+        sync_fn()
+        # In-process replica sync may not bump PRAGMA data_version on the same handle.
+        self._live_cache.clear()
+
     def close(self) -> None:
-        self.conn.close()
+        if self._owns_conn:
+            self.conn.close()
         self._live_cache.clear()
