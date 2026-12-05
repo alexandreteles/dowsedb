@@ -39,19 +39,17 @@ def search_one(
     candidate_limit: int = 50,
     rrf_k: int = 60,
     raw: bool = False,
-    bm25_text_weight: float = 0.9,
     query_embedding=None,
     nprobe: "int | None" = None,
 ) -> "list[SearchResult]":
     """Execute a single interactive search query against *index*."""
-    text_weight = float(bm25_text_weight)
     rerank_with = normalize_rerank(rerank)
     nprobe = validate_nprobe(nprobe)
     vectors = supplied_query_vectors(query_embedding, mode, rerank_with)
 
     if mode == "lexical":
         base_limit = rerank_depth if rerank_with else top_k
-        ranked = lexical_rank(index.conn, query, limit=base_limit, text_weight=text_weight, raw=raw)
+        ranked = lexical_rank(index.conn, index._lexical, index._decode_payload, query, limit=base_limit, raw=raw)
         if rerank_with:
             ranked = _rerank_vector_candidates(
                 index, ranked, rerank_with, limit=top_k, query_text=query, vectors=vectors
@@ -68,7 +66,7 @@ def search_one(
             nprobe=nprobe,
         )
     elif mode == "hybrid":
-        lexical = lexical_rank(index.conn, query, limit=candidate_limit, text_weight=text_weight)
+        lexical = lexical_rank(index.conn, index._lexical, index._decode_payload, query, limit=candidate_limit)
         semantic = _semantic_rank(
             index,
             query_text=query,
@@ -98,12 +96,10 @@ def batch_search(
     candidate_limit: int = 50,
     rrf_k: int = 60,
     raw: bool = False,
-    bm25_text_weight: float = 0.9,
     include_documents: bool = True,
     nprobe: "int | None" = None,
 ) -> Run:
     """Execute stored queries in batch against *index* and return a :class:`Run`."""
-    text_weight = float(bm25_text_weight)
     rerank_with = normalize_rerank(rerank)
     nprobe = validate_nprobe(nprobe)
     if mode not in ("lexical", "semantic", "hybrid"):
@@ -146,7 +142,6 @@ def batch_search(
             candidate_limit=candidate_limit,
             rrf_k=rrf_k,
             raw=raw,
-            text_weight=text_weight,
             dense_options=dense_options,
         )
         run[query_id] = materialize_results(
@@ -168,7 +163,6 @@ def _batch_rank_one(
     candidate_limit: int,
     rrf_k: int,
     raw: bool,
-    text_weight: float,
     dense_options: dict,
 ):
     if query_text is None:
@@ -176,13 +170,13 @@ def _batch_rank_one(
         raise ValueError(f"Query {query_id!r} has no stored query text for mode={mode!r}{stage}.")
     if mode == "lexical":
         base_limit = rerank_depth if rerank_with else top_k
-        ranked = lexical_rank(index.conn, query_text, limit=base_limit, text_weight=text_weight, raw=raw)
+        ranked = lexical_rank(index.conn, index._lexical, index._decode_payload, query_text, limit=base_limit, raw=raw)
         if rerank_with:
             ranked = _rerank_vector_candidates(
                 index, ranked, rerank_with, limit=top_k, query_text=query_text, query_id=query_id
             )
         return ranked
-    lexical = lexical_rank(index.conn, query_text, limit=candidate_limit, text_weight=text_weight)
+    lexical = lexical_rank(index.conn, index._lexical, index._decode_payload, query_text, limit=candidate_limit)
     semantic = _semantic_rank(index, vectors=query_vectors, limit=candidate_limit, **dense_options)
     return reciprocal_rank_fusion(lexical, semantic, rrf_k)
 

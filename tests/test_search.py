@@ -54,6 +54,42 @@ def test_highlight_marks_matches_in_the_document_text(index):
 
 def test_lexical_search_empty_query_returns_nothing(index):
     assert index.search("???", mode="lexical") == []
+    assert index.search("cats", mode="lexical", top_k=0) == []
+
+
+def test_tantivy_no_fts5_tables_unicode_and_sidecar_rebuild(tmp_path):
+    import shutil
+
+    db_path = tmp_path / "uni.db"
+    body = "Paul’s café — great programming in Lisp! Final Lisp note."
+    with Index.open(db_path) as idx:
+        idx.index_documents(
+            [{"id": "u1", "body": body}, {"id": "u2", "body": "completely unrelated text"}],
+            text_field="body",
+        )
+        # No SQLite FTS5 shadow tables exist.
+        fts_tables = idx.conn.execute(
+            "SELECT name FROM sqlite_master WHERE name LIKE '%fts%'"
+        ).fetchall()
+        assert fts_tables == []
+
+        # Exact UTF-8 highlight and custom-tag snippet work with custom text_field.
+        hl = idx.highlight("lisp", pre="<mark>", post="</mark>")[0]
+        assert hl.id == "u1"
+        assert hl.highlight == body.replace("Lisp", "<mark>Lisp</mark>")
+
+        snip = idx.snippet("lisp", pre="[", post="]", ellipsis="~", max_tokens=5)[0]
+        assert snip.id == "u1"
+        assert "[Lisp]" in snip.snippet
+
+        # raw=True supports Tantivy/Lucene phrase syntax.
+        assert [r.id for r in idx.search('"programming in lisp"', mode="lexical", raw=True)] == ["u1"]
+
+    # Deleting the sidecar simulates opening a freshly synced Turso replica or copied .db file.
+    shutil.rmtree(tmp_path / "uni.db.tantivy")
+    with Index.open(db_path) as idx:
+        hits = idx.search("program lisp", mode="lexical")
+        assert [h.id for h in hits] == ["u1"]
 
 
 @pytest.mark.parametrize("precision", ["binary", "int4", "int8", "int16", "float"])

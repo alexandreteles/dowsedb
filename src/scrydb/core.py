@@ -42,12 +42,14 @@ for ``"int16"``), which together select any standard strategy, e.g.:
     Binary >> Int16/Cosine            mode="semantic", precision="binary", rerank=True
     Hybrid/RRF                        mode="hybrid"
 
-Vector search (binary Hamming and int4/int8/int16/float cosine) is powered by
-Numba kernels over SQLite tables and memory-mapped snapshots.
+Lexical search (BM25, snippets, highlighting) is powered by Tantivy in a
+sidecar directory alongside the SQLite database (or inside each Snapshot
+directory). Vector search (binary Hamming and int4/int8/int16/float cosine) is
+powered by Numba kernels over SQLite tables and memory-mapped snapshots.
 
-Requires: numpy, numba, tqdm, msgspec (on CPython), pandas (for ``to_dataframe``),
-sentence-transformers (only exercised when a model is attached or
-precomputed embeddings are indexed/searched).
+Requires: numpy, numba, tantivy, faiss-cpu, tqdm, msgspec (on CPython), pandas
+(for ``to_dataframe``), sentence-transformers (only exercised when a model is
+attached or precomputed embeddings are indexed/searched).
 """
 from __future__ import annotations
 
@@ -59,6 +61,7 @@ from .models import Run, SearchResult, SentenceEmbedding
 from .search import lexical as lexical_search
 from .search import pipeline as search_pipeline
 from .storage import indexing
+from .storage import lexical as lexical_store
 from .storage import sqlite as sqlite_store
 from .storage import vectors as vector_storage
 from .storage.tables import EmbeddingTable, PayloadTable, rows_from
@@ -67,7 +70,7 @@ __all__ = ["Index", "Run", "SearchResult", "SentenceEmbedding"]
 
 
 class Index:
-    """A document + query store supporting lexical (FTS5/BM25) and, once a
+    """A document + query store supporting lexical (Tantivy/BM25) and, once a
     model is attached, dense/hybrid search.
 
     Dense search supports binary Hamming distance and int4, int8, int16,
@@ -106,6 +109,7 @@ class Index:
         try:
             self._configure()
             sqlite_store.create_tables(self.conn)
+            self._lexical = lexical_store.TantivyStore(lexical_store.sidecar_path(self.db_path))
         except BaseException:
             if self._owns_conn:
                 self.conn.close()
@@ -280,6 +284,8 @@ class Index:
             store_int16_embeddings=store_int16_embeddings,
             store_int4_embeddings=store_int4_embeddings,
             model=self._model,
+            lexical_store=self._lexical,
+            decode_payload=self._decode_payload,
         )
 
     def index_queries(
@@ -310,11 +316,13 @@ class Index:
             store_int16_embeddings=store_int16_embeddings,
             store_int4_embeddings=store_int4_embeddings,
             model=self._model,
+            lexical_store=self._lexical,
+            decode_payload=self._decode_payload,
         )
 
     def optimize_fts(self) -> None:
-        """Merge FTS5 index segments after bulk edits. Run on a writable index."""
-        indexing.optimize_fts(self.conn, self._live_cache)
+        """Merge Tantivy index segments after bulk edits. Run on a writable index."""
+        indexing.optimize_fts(self.conn, self._lexical, self._decode_payload)
 
     def update_metadata(
         self,
@@ -354,7 +362,6 @@ class Index:
         rrf_k: int = 60,
         raw: bool = False,
         *,
-        bm25_text_weight: float = 0.9,
         query_embedding=None,
         nprobe: "int | None" = None,
     ) -> "list[SearchResult]":
@@ -370,7 +377,6 @@ class Index:
             candidate_limit=candidate_limit,
             rrf_k=rrf_k,
             raw=raw,
-            bm25_text_weight=bm25_text_weight,
             query_embedding=query_embedding,
             nprobe=nprobe,
         )
@@ -388,7 +394,6 @@ class Index:
         rrf_k: int = 60,
         raw: bool = False,
         *,
-        bm25_text_weight: float = 0.9,
         include_documents: bool = True,
         nprobe: "int | None" = None,
     ) -> Run:
@@ -404,7 +409,6 @@ class Index:
             candidate_limit=candidate_limit,
             rrf_k=rrf_k,
             raw=raw,
-            bm25_text_weight=bm25_text_weight,
             include_documents=include_documents,
             nprobe=nprobe,
         )
@@ -414,19 +418,18 @@ class Index:
     def snippet(
         self,
         query: str,
-        column: int = -1,
         pre: str = "<b>",
         post: str = "</b>",
         ellipsis: str = "...",
         max_tokens: int = 30,
         limit: int = 20,
     ) -> "list[SearchResult]":
-        """Short fragments of matching documents with match markup, via SQLite's ``snippet()``."""
+        """Short fragments of matching documents with match markup, via Tantivy."""
         return lexical_search.snippet(
             self.conn,
+            self._lexical,
             self._decode_payload,
             query,
-            column=column,
             pre=pre,
             post=post,
             ellipsis=ellipsis,
@@ -437,18 +440,16 @@ class Index:
     def highlight(
         self,
         query: str,
-        column: int = 1,
         pre: str = "<b>",
         post: str = "</b>",
         limit: int = 20,
     ) -> "list[SearchResult]":
-        """Full text with match markup. FTS column 1 contains the document
-        text; column 0 contains its unindexed ID."""
+        """Full document text with match markup."""
         return lexical_search.highlight(
             self.conn,
+            self._lexical,
             self._decode_payload,
             query,
-            column=column,
             pre=pre,
             post=post,
             limit=limit,
@@ -466,15 +467,17 @@ class Index:
         return self._live_cache.get(self.conn, precision, dim)
 
     def sync(self) -> None:
-        """Synchronize a libSQL embedded replica with its remote primary and refresh cached vectors."""
+        """Synchronize a libSQL embedded replica with its remote primary and refresh cached indexes."""
         sync_fn = getattr(self.conn, "sync", None)
         if sync_fn is None:
             raise NotImplementedError("sync() is only supported on libsql connections")
         sync_fn()
         # In-process replica sync may not bump PRAGMA data_version on the same handle.
         self._live_cache.clear()
+        self._lexical.invalidate()
 
     def close(self) -> None:
         if self._owns_conn:
             self.conn.close()
         self._live_cache.clear()
+        self._lexical.close()

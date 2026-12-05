@@ -3,9 +3,9 @@
     <h1 align="center">scrydb</h1>
 </p>
 
-``scrydb``'s purpose is making lexical, dense, and hybrid search possible with [SQLite](https://sqlite.org/). Hardware requirements are kept low and everything is self-contained in a single file, i.e., the raw documents, their embeddings, and the lexical index are stored in a single SQLite file.
+``scrydb``'s purpose is making lexical, dense, and hybrid search fast with low hardware requirements. Documents, queries, and vector embeddings are stored in [SQLite](https://sqlite.org/) (or opt-in `libsql`), paired with a local [Tantivy](https://github.com/quickwit-oss/tantivy) full-text index sidecar.
 
-- Lexical search is made possible by the [FTS5 extension for SQLite](https://sqlite.org/fts5.html).
+- Lexical search uses [Tantivy](https://github.com/quickwit-oss/tantivy) BM25 with English stemming, snippets, and highlighting (no SQLite FTS5 shadow tables).
 - Semantic search can use binary Hamming distance or int4, int8, int16 (default high-precision storage), or float32 cosine similarity. Use `rerank=True` (shorthand for `"int16"`) to score first-stage candidates with higher precision.
 - Hybrid search relies on [Reciprocal Rank Fusion](https://dl.acm.org/doi/10.1145/1571941.1572114) to fuse lexical and semantic search results.
 
@@ -64,15 +64,11 @@ metadata. If you used custom field names for indexing, pass the same
 `id_field`, `text_field`, and `embedding_field`. After many edits to document
 text, run `scrydb optimize --db idx.db`.
 
-For lexical and hybrid search, `bm25_text_weight` sets the FTS5 weight of the
-indexed text column (default 0.9). FTS5 fixes its BM25 constants at
-`k1=1.2` and `b=0.75`.
-
 ### Search modes, precision, and rerank
 
 `search()`/`batch_search()` take three orthogonal knobs:
 
-- `mode` — `"lexical"` (BM25 over FTS5), `"semantic"` (vector search), or `"hybrid"` (Reciprocal Rank Fusion of both).
+- `mode` — `"lexical"` (BM25 via Tantivy), `"semantic"` (vector search), or `"hybrid"` (Reciprocal Rank Fusion of both).
 - `precision` — which vector representation `mode="semantic"`/the semantic side of `mode="hybrid"` ranks with: `"binary"` (default), `"int4"`, `"int8"`, `"int16"`, or `"float"`.
 - `rerank` — `False` (default), `True` (shorthand for `"int16"`), or an explicit precision (`"binary"`, `"int4"`, `"int8"`, `"int16"`, or `"float"`).
 

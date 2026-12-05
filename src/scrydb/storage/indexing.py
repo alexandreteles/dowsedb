@@ -1,9 +1,10 @@
-"""Batch document/query indexing, FTS5 synchronization, and metadata updates."""
+"""Batch document/query indexing, Tantivy synchronization, and metadata updates."""
 from __future__ import annotations
 
 import json
 import sqlite3
 from collections.abc import Mapping
+from contextlib import ExitStack
 from itertools import islice
 from typing import Iterator
 
@@ -12,7 +13,14 @@ from tqdm import tqdm
 
 from ..search.precision import PRECISIONS
 from . import vectors as vector_storage
-from .sqlite import rowids_for_ids, savepoint, store_query_text_field, table_exists, total_changes
+from .sqlite import (
+    bump_lexical_version,
+    rowids_for_ids,
+    savepoint,
+    store_query_text_field,
+    table_exists,
+    total_changes,
+)
 from .tables import index_records
 
 
@@ -31,8 +39,10 @@ def index_rows(
     store_int16_embeddings: bool = True,
     store_int4_embeddings: bool = False,
     model,
+    lexical_store=None,
+    decode_payload=None,
 ) -> None:
-    """Ingest normalized rows into *table*, FTS5, and vector tables in atomic batches."""
+    """Ingest normalized rows into *table*, Tantivy (for documents), and vector tables in atomic batches."""
     precisions = ["binary"]
     if store_int4_embeddings:
         precisions.append("int4")
@@ -49,19 +59,32 @@ def index_rows(
         rows = islice(rows, max(0, limit))
 
     progress = tqdm(rows, desc=f"Indexing {table}", unit="rows", unit_scale=True, total=limit)
-    with progress:
+    with progress, ExitStack() as stack:
         records = index_records(progress, id_field, text_field, embedding_field, table == "queries")
+        apply_lexical = None
         # Repeated IDs take their last payload, text, and vector in this batch.
         while batch := dict(islice(records, batch_size)):
-            _write_batch(conn, table, batch, precisions, text_field, model)
+            lexical_update = _write_batch(conn, table, batch, precisions, text_field, model)
+            if lexical_update is not None and lexical_store is not None:
+                existing_ids, text_batch, prev_version, new_version = lexical_update
+                if apply_lexical is None:
+                    # Lazily open one Tantivy writer sized to the actual batch, after SQLite commits.
+                    apply_lexical, needs_first = stack.enter_context(
+                        lexical_store.write_session(conn, decode_payload, len(text_batch), prev_version)
+                    )
+                    if not needs_first:
+                        continue
+                apply_lexical(existing_ids, text_batch, new_version)
 
 
 def _write_batch(conn: sqlite3.Connection, table: str, batch: dict, precisions: "list[str]", text_field: str, model):
     payloads, texts, embeddings, pending = [], [], [], []
     for item_id, (payload, text, vector) in batch.items():
-        payloads.append((item_id, payload))
         if table == "documents":
+            payloads.append((item_id, payload, text_field))
             texts.append((item_id, text))
+        else:
+            payloads.append((item_id, payload))
         if vector is not None:
             embeddings.append((item_id, np.asarray(vector, dtype=np.float32)))
         elif model is not None and text is not None:
@@ -69,10 +92,15 @@ def _write_batch(conn: sqlite3.Connection, table: str, batch: dict, precisions: 
     if pending:
         _encode_pending_texts(model, pending, embeddings, table == "queries")
     with conn:
-        id_rowids, existing_rowids = _flush_payloads(conn, table, payloads, texts)
+        id_rowids, existing = _flush_payloads(conn, table, payloads)
         if table == "queries":
             store_query_text_field(conn, text_field, batch)
-        _flush_vector_embeddings(conn, table, id_rowids, existing_rowids, embeddings, precisions)
+        _flush_vector_embeddings(conn, table, id_rowids, list(existing.values()), embeddings, precisions)
+        new_version = bump_lexical_version(conn) if table == "documents" else None
+    if table == "documents":
+        assert new_version is not None
+        return list(existing), texts, new_version - 1, new_version
+    return None
 
 
 def _encode_pending_texts(model, pending, embedding_batch, is_query: bool) -> None:
@@ -88,29 +116,24 @@ def _flush_payloads(
     conn: sqlite3.Connection,
     table: str,
     payload_batch: list,
-    text_batch: "list | None",
-) -> "tuple[dict[str, int], list[int]]":
-    """Upsert *payload_batch* into *table*, preserving existing rowids and
-    synchronizing ``documents_fts`` by rowid."""
+) -> "tuple[dict[str, int], dict[str, int]]":
+    """Upsert *payload_batch* into *table*, preserving existing rowids."""
     item_ids = [row[0] for row in payload_batch]
     existing = rowids_for_ids(conn, table, item_ids)
-    conn.executemany(
-        f"INSERT INTO {table} (id, payload) VALUES (?, ?) "
-        "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
-        payload_batch,
-    )
-    id_rowids = rowids_for_ids(conn, table, item_ids)
-    if text_batch:
-        if existing:
-            conn.executemany(
-                "DELETE FROM documents_fts WHERE rowid = ?",
-                [(rowid,) for rowid in existing.values()],
-            )
+    if table == "documents":
         conn.executemany(
-            "INSERT INTO documents_fts (rowid, id, text) VALUES (?, ?, ?)",
-            [(id_rowids[doc_id], doc_id, text) for doc_id, text in text_batch],
+            "INSERT INTO documents (id, payload, text_field) VALUES (?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, text_field = excluded.text_field",
+            payload_batch,
         )
-    return id_rowids, list(existing.values())
+    else:
+        conn.executemany(
+            f"INSERT INTO {table} (id, payload) VALUES (?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+            payload_batch,
+        )
+    id_rowids = rowids_for_ids(conn, table, item_ids)
+    return id_rowids, existing
 
 
 def _flush_vector_embeddings(
@@ -138,12 +161,9 @@ def _flush_vector_embeddings(
         conn.executemany(f"INSERT INTO {target_table}(rowid,embedding) VALUES (?,?)", rows)
 
 
-def optimize_fts(conn: sqlite3.Connection, live_cache: vector_storage.LiveCache) -> None:
-    """Merge FTS5 index segments without invalidating cached vector matrices."""
-    changes_before = total_changes(conn)
-    with savepoint(conn):
-        conn.execute("INSERT INTO documents_fts(documents_fts) VALUES ('optimize')")
-    live_cache.ignored_changes += total_changes(conn) - changes_before
+def optimize_fts(conn: sqlite3.Connection, lexical_store, decode_payload) -> None:
+    """Merge Tantivy index segments without invalidating cached vector matrices."""
+    lexical_store.optimize(conn, decode_payload)
 
 
 def update_metadata(

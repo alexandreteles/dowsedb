@@ -1,113 +1,82 @@
-"""Lexical FTS5/BM25 ranking, snippets, highlighting, RRF fusion, and result materialization."""
+"""Lexical Tantivy/BM25 ranking, snippets, highlighting, RRF fusion, and result materialization."""
 from __future__ import annotations
 
-import re
 import sqlite3
 
 from ..models import SearchResult
+from ..storage.lexical import as_or_query, quote_term, terms
 from ..storage.sqlite import chunks
 
-# Allowlist, not a blocklist: keep only word characters as terms and
-# discard everything else. Nothing outside \w ever reaches the FTS5 query string.
-_WORD_RE = re.compile(r"\w+", re.UNICODE)
-
-
-def terms(text: str) -> "list[str]":
-    return _WORD_RE.findall(text.lower())
-
-
-def quote_term(term: str) -> str:
-    """Turn *term* into an FTS5 double-quoted string literal."""
-    return '"' + term.replace('"', '""') + '"'
-
-
-def as_or_query(text: str) -> str:
-    """Turn arbitrary free-form text into a safe FTS5 MATCH expression
-    that OR-matches any of its words."""
-    extracted = terms(text)
-    if not extracted:
-        return ""  # MATCH '' is itself a syntax error — caller must check
-    return " OR ".join(quote_term(term) for term in extracted)
+__all__ = [
+    "as_or_query",
+    "highlight",
+    "lexical_rank",
+    "materialize_results",
+    "quote_term",
+    "reciprocal_rank_fusion",
+    "snippet",
+    "terms",
+]
 
 
 def lexical_rank(
     conn: sqlite3.Connection,
+    lexical_store,
+    decode_payload,
     query: str,
     limit: int,
-    text_weight: float = 0.9,
     raw: bool = False,
 ):
-    match_expr = query if raw else as_or_query(query)
-    if not match_expr:
-        return []
-    cursor = conn.execute(
-        """
-        SELECT d.id, bm25(documents_fts, 0.0, ?) AS score
-        FROM documents_fts JOIN documents d ON d.rowid = documents_fts.rowid
-        WHERE documents_fts MATCH ?
-        ORDER BY score, d.id LIMIT ?
-        """,
-        (text_weight, match_expr, limit),
-    )
-    # FTS5's bm25() is lower-is-better; negate so "higher is better"
-    # holds for every ranker's score, matching cosine/rrf.
-    return [(doc_id, {"score": -score}) for doc_id, score in cursor.fetchall()]
+    return lexical_store.rank(conn, decode_payload, query, limit, raw=raw)
 
 
 def snippet(
     conn: sqlite3.Connection,
+    lexical_store,
     decode_payload,
     query: str,
-    column: int = -1,
     pre: str = "<b>",
     post: str = "</b>",
     ellipsis: str = "...",
     max_tokens: int = 30,
     limit: int = 20,
 ) -> "list[SearchResult]":
-    """Short fragments of matching documents with match markup, via SQLite's ``snippet()``."""
-    bounded_tokens = max(1, min(int(max_tokens), 64))
-    match_expr = as_or_query(query)
-    if not match_expr:
-        return []
-    cursor = conn.execute(
-        """
-        SELECT d.id, d.payload, snippet(documents_fts, ?, ?, ?, ?, ?) AS snippet_text
-        FROM documents_fts JOIN documents d ON d.rowid = documents_fts.rowid
-        WHERE documents_fts MATCH ? LIMIT ?
-        """,
-        (column, pre, post, ellipsis, bounded_tokens, match_expr, limit),
-    )
+    """Short fragments of matching documents with match markup, via Tantivy's ``SnippetGenerator``."""
     return [
-        SearchResult(id=doc_id, snippet=snippet_text, document=decode_payload(payload))
-        for doc_id, payload, snippet_text in cursor.fetchall()
+        SearchResult(id=doc_id, snippet=snippet_text, document=payload)
+        for doc_id, payload, snippet_text in lexical_store.snippet_hits(
+            conn,
+            decode_payload,
+            query,
+            pre=pre,
+            post=post,
+            ellipsis=ellipsis,
+            max_tokens=max_tokens,
+            limit=limit,
+        )
     ]
 
 
 def highlight(
     conn: sqlite3.Connection,
+    lexical_store,
     decode_payload,
     query: str,
-    column: int = 1,
     pre: str = "<b>",
     post: str = "</b>",
     limit: int = 20,
 ) -> "list[SearchResult]":
-    """Full text with match markup. FTS column 1 contains the document text; column 0 its unindexed ID."""
-    match_expr = as_or_query(query)
-    if not match_expr:
-        return []
-    cursor = conn.execute(
-        """
-        SELECT d.id, d.payload, highlight(documents_fts, ?, ?, ?) AS highlighted_text
-        FROM documents_fts JOIN documents d ON d.rowid = documents_fts.rowid
-        WHERE documents_fts MATCH ? LIMIT ?
-        """,
-        (column, pre, post, match_expr, limit),
-    )
+    """Full document text with match markup."""
     return [
-        SearchResult(id=doc_id, highlight=highlighted_text, document=decode_payload(payload))
-        for doc_id, payload, highlighted_text in cursor.fetchall()
+        SearchResult(id=doc_id, highlight=highlighted_text, document=payload)
+        for doc_id, payload, highlighted_text in lexical_store.highlight_hits(
+            conn,
+            decode_payload,
+            query,
+            pre=pre,
+            post=post,
+            limit=limit,
+        )
     ]
 
 

@@ -146,26 +146,62 @@ def is_snapshot(conn: sqlite3.Connection) -> bool:
 
 
 def create_tables(conn: sqlite3.Connection) -> None:
-    """Initialize core documents, FTS5, queries, and vector metadata tables."""
+    """Initialize core documents, queries, lexical version metadata, and vector metadata tables."""
     if is_snapshot(conn):
         raise ValueError("Open this read-only generation with Snapshot.open(directory)")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS documents "
-        "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL)"
-    )
-    conn.execute(
-        """
-        CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts
-        USING fts5(id UNINDEXED, text, tokenize='porter')
-        """
+        "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
+        "text_field TEXT NOT NULL DEFAULT 'text')"
     )
     conn.execute(
         "CREATE TABLE IF NOT EXISTS queries "
         "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
         "text_field TEXT NOT NULL DEFAULT 'text')"
     )
+    conn.execute("CREATE TABLE IF NOT EXISTS scry_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("INSERT OR IGNORE INTO scry_meta (key, value) VALUES ('lexical_version', '0')")
     vectors.metadata(conn)
     conn.commit()
+
+
+def lexical_version(conn) -> int:
+    row = conn.execute("SELECT value FROM scry_meta WHERE key = 'lexical_version'").fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def bump_lexical_version(conn) -> int:
+    next_version = lexical_version(conn) + 1
+    conn.execute(
+        "INSERT INTO scry_meta (key, value) VALUES ('lexical_version', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (str(next_version),),
+    )
+    return next_version
+
+
+def iter_document_texts(conn, decode_payload):
+    """Stream ``(doc_id, indexed_text)`` pairs from ``documents`` for Tantivy builds/rebuilds."""
+    cursor = conn.execute("SELECT id, payload, text_field FROM documents")
+    for doc_id, payload, field in iter_cursor(cursor):
+        value = decode_payload(payload).get(field)
+        yield doc_id, "" if value is None else str(value)
+
+
+def document_texts_for_ids(conn, doc_ids: "list[str]", decode_payload) -> "dict[str, tuple[dict, str]]":
+    """Fetch decoded ``(payload_dict, indexed_text)`` for *doc_ids*."""
+    result: dict[str, tuple[dict, str]] = {}
+    unique_ids = list(dict.fromkeys(doc_ids))
+    for group in chunks(unique_ids):
+        placeholders = ",".join("?" for _ in group)
+        rows = conn.execute(
+            f"SELECT id, payload, text_field FROM documents WHERE id IN ({placeholders})", group
+        ).fetchall()
+        for doc_id, payload, field in rows:
+            decoded = decode_payload(payload)
+            value = decoded.get(field)
+            result[doc_id] = (decoded, "" if value is None else str(value))
+    return result
 
 
 def rowids_for_ids(conn: sqlite3.Connection, collection: str, ids: "list[str]") -> "dict[str, int]":

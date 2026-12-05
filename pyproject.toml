@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [
     { name = "Timo Breuer", email = "timobreuer@acm.org" },
 ]
-keywords = ["sqlite", "fts5", "information-retrieval", "search", "embeddings", "vector-search"]
+keywords = ["sqlite", "tantivy", "bm25", "information-retrieval", "search", "embeddings", "vector-search"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: POSIX :: Linux",
@@ -25,9 +25,10 @@ classifiers = [
 dependencies = [
     "faiss-cpu>=1.16.0",
     "msgspec>=0.18.6; implementation_name == 'cpython'",
-    "numpy>=1.25",
-    "tqdm>=4.60",
     "numba>=0.60",
+    "numpy>=1.25",
+    "tantivy>=0.27.0",
+    "tqdm>=4.60",
 ]
 
 [project.optional-dependencies]

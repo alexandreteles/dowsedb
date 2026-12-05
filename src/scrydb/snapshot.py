@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .core import Index
 from .search.precision import PRECISIONS
+from .storage import lexical as lexical_store
 from .storage import sqlite as sqlite_store
+from .storage import vectors as vector_storage
 from .storage.sqlite import SNAPSHOT_ID
 from .vector.matrix import MATRIX_CLASSES
 
@@ -31,13 +34,14 @@ class Snapshot(Index):
             stage.mkdir()
             db = stage / "index.sqlite"
             sqlite_store.backup_database(index.conn, db)
-            with Index.open(db) as frozen, frozen.conn:
-                frozen.conn.execute("PRAGMA journal_mode=DELETE")
+            with closing(sqlite_store.connect(db)) as frozen, frozen:
+                frozen.execute("PRAGMA journal_mode=DELETE")
                 for precision in PRECISIONS:
-                    dim = frozen._dimension(f"vec_documents_{precision}")
+                    dim = vector_storage.vector_dimension(frozen, f"vec_documents_{precision}")
                     if dim is not None:
-                        MATRIX_CLASSES[precision].read(frozen.conn, dim, stage)
-                frozen.conn.execute(f"PRAGMA application_id={SNAPSHOT_ID}")
+                        MATRIX_CLASSES[precision].read(frozen, dim, stage)
+                lexical_store.TantivyStore.build_snapshot(frozen, index._decode_payload, stage / "tantivy")
+                frozen.execute(f"PRAGMA application_id={SNAPSHOT_ID}")
             stage.rename(target)
 
     def __init__(self, db_path: "str | Path", *, backend: str = "sqlite", **connect_kwargs):
@@ -48,14 +52,18 @@ class Snapshot(Index):
         self._owns_conn = True
         db = self.db_path / "index.sqlite"
         self.conn = sqlite_store.connect(db, backend=backend, readonly=True, **connect_kwargs)
+        self._lexical = None
         try:
             self._configure()
             if not self._is_snapshot():
                 raise ValueError("Open a generation published by Snapshot.build()")
             self.conn.execute(f"PRAGMA mmap_size={db.stat().st_size}")
             self._open_vectors()
+            self._lexical = lexical_store.TantivyStore.open_readonly(self.db_path / "tantivy")
         except BaseException:
             self._mapped.clear()
+            if self._lexical is not None:
+                self._lexical.close()
             self.conn.close()
             raise
 
