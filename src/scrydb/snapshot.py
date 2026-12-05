@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 from .core import Index
 from .search.precision import PRECISIONS
-from .storage.migration import SNAPSHOT_ID
+from .storage.sqlite import SNAPSHOT_ID
 from .vector.matrix import MATRIX_CLASSES
 
 
@@ -41,13 +41,13 @@ class Snapshot(Index):
                 frozen.conn.execute(f"PRAGMA application_id={SNAPSHOT_ID}")
             stage.rename(target)
 
-    def __init__(self, db_path, vec_ext_path="auto"):
+    def __init__(self, db_path):
         self.db_path = Path(db_path).resolve()
         self._mapped: dict[str, object] = {}
         db = self.db_path / "index.sqlite"
         self.conn = sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)
         try:
-            self._configure(vec_ext_path)
+            self._configure()
             if not self._is_snapshot():
                 raise ValueError("Open a generation published by Snapshot.build()")
             self.conn.execute(f"PRAGMA mmap_size={db.stat().st_size}")

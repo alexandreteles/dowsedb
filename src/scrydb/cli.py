@@ -50,13 +50,12 @@ def _rerank_type(value: str):
     normalized = value.lower()
     if normalized in ("none", "false", ""):
         return False
-    if normalized in ("binary", "int4", "int8", "int16", "float", "hamming", "cosine"):
+    if normalized in ("binary", "int4", "int8", "int16", "float"):
         return normalized
     if normalized == "true":
         return True
     raise argparse.ArgumentTypeError(
-        f"invalid rerank {value!r}; expected none, binary, int4, int8, int16, float "
-        "(or the legacy aliases hamming/cosine)"
+        f"invalid rerank {value!r}; expected none, binary, int4, int8, int16, or float"
     )
 
 
@@ -106,7 +105,7 @@ def cmd_index(args: argparse.Namespace) -> int:
 
 
 def cmd_optimize(args: argparse.Namespace) -> int:
-    with Index.open(args.db, vec_ext_path=None) as index:
+    with Index.open(args.db) as index:
         index.optimize_fts()
     return 0
 
@@ -264,8 +263,7 @@ def _add_search_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--rerank", type=_rerank_type, default=_rerank_type(_env("SCRYDB_RERANK", "none")),
-        help="none, binary, int4, int8, int16, or float (legacy aliases hamming/cosine also accepted) "
-             "(env: SCRYDB_RERANK, default: none)",
+        help="none, binary, int4, int8, int16, or float (env: SCRYDB_RERANK, default: none)",
     )
     parser.add_argument(
         "--top-k", type=int, default=int(_env("SCRYDB_TOP_K", "10")), help="env: SCRYDB_TOP_K (default: %(default)s)"

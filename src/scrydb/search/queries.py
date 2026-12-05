@@ -9,21 +9,9 @@ from math import isfinite
 import numpy as np
 
 from ..storage import vectors as vector_storage
-from ..storage.sqlite import chunks, has_query_text_field, stored_query_texts, table_exists
+from ..storage.sqlite import chunks, stored_query_texts, table_exists
 from ..vector.matrix import workspace
-from .precision import NUMPY_DTYPE, POPCOUNT_U8, PRECISIONS, normalize_rerank, valid_distance
-
-
-def resolve_rerank(conn: sqlite3.Connection, rerank: "bool | str | None") -> "str | None":
-    """Resolve ``rerank=`` against *conn*, defaulting ``True`` to ``int16`` (or ``float`` on float-only indexes)."""
-    if rerank is True:
-        default = (
-            "float"
-            if not table_exists(conn, "vec_documents_int16") and table_exists(conn, "vec_documents_float")
-            else "int16"
-        )
-        return normalize_rerank(rerank, default_precision=default)
-    return normalize_rerank(rerank)
+from .precision import NUMPY_DTYPE, POPCOUNT_U8, PRECISIONS, valid_distance
 
 
 def _has_query_sources(stored: dict, needed: set[str]) -> bool:
@@ -141,14 +129,11 @@ def _batch_vectors_for_group(model, batch, stored_map, precisions):
 
 
 def iter_batch_query_inputs(conn: sqlite3.Connection, model, decode_payload, ids, precisions, *, need_text: bool = True):
-    has_field_column = has_query_text_field(conn) if need_text else None
     available = {precision for precision in PRECISIONS if table_exists(conn, f"vec_queries_{precision}")} if precisions else set()
     for group in chunks(ids, 32):
         stored_map = _stored_query_vectors_batch(conn, group, precisions, available) if precisions else None
         text_ids = _ids_needing_text(group, stored_map, precisions, need_text)
-        if text_ids and has_field_column is None:
-            has_field_column = has_query_text_field(conn)
-        texts = stored_query_texts(conn, text_ids, has_field_column, decode_payload) if text_ids else {}
+        texts = stored_query_texts(conn, text_ids, decode_payload) if text_ids else {}
         batch = [(query_id, texts.get(query_id)) for query_id in group]
         vectors = _batch_vectors_for_group(model, batch, stored_map, precisions)
         for (query_id, text), query_vectors in zip(batch, vectors):
