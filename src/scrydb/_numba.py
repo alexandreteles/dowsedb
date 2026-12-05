@@ -1,0 +1,283 @@
+"""Exact cosine, int8 quantization, norm, and thread-safe heap kernels."""
+from __future__ import annotations
+
+import heapq
+
+import numpy as np
+from numba import njit, prange
+
+from ._hamming import hamming_batch as _hamming_batch_impl
+from ._hamming import hamming_selected
+from ._hamming import hamming_topk as _hamming_topk_impl
+from ._packed import PACKED_ROWS, packed_scores
+from ._parallel import available_cores, parallel_enabled
+
+__all__ = [
+    "PACKED_ROWS",
+    "available_cores",
+    "cosine_similarities",
+    "dot_rows_scaled",
+    "exact_topk_into",
+    "hamming_batch",
+    "hamming_selected",
+    "hamming_topk",
+    "packed_scores",
+    "parallel_enabled",
+    "push_top_float32",
+    "quantize_int8",
+    "row_norms",
+    "winners",
+]
+
+_PAR_DOT_OPS = 2_000_000
+_PAR_NORM_OPS = 2_000_000
+
+
+@njit(cache=True, fastmath={"reassoc", "contract"})
+def _dot_rows_scaled_serial(rows, inverse_norms, query):
+    row_count = len(rows)
+    dimension_count = len(query)
+    scores = np.empty(row_count, dtype=np.float32)
+    for row_index in range(row_count):
+        scale = inverse_norms[row_index]
+        if scale == 0.0:
+            scores[row_index] = np.float32(-np.inf)
+            continue
+        dot = np.float32(0.0)
+        for dim in range(dimension_count):
+            dot += np.float32(rows[row_index, dim]) * query[dim]
+        scores[row_index] = dot * scale
+    return scores
+
+
+@njit(cache=True, fastmath={"reassoc", "contract"}, parallel=True)
+def _dot_rows_scaled_parallel(rows, inverse_norms, query):
+    row_count = len(rows)
+    dimension_count = len(query)
+    scores = np.empty(row_count, dtype=np.float32)
+    for row_index in prange(row_count):
+        scale = inverse_norms[row_index]
+        if scale == 0.0:
+            scores[row_index] = np.float32(-np.inf)
+            continue
+        dot = np.float32(0.0)
+        for dim in range(dimension_count):
+            dot += np.float32(rows[row_index, dim]) * query[dim]
+        scores[row_index] = dot * scale
+    return scores
+
+
+def dot_rows_scaled(rows, inverse_norms, query):
+    """Compute float32 scaled dot products across all rows."""
+    if parallel_enabled(len(rows) * len(query), _PAR_DOT_OPS):
+        return _dot_rows_scaled_parallel(rows, inverse_norms, query)
+    return _dot_rows_scaled_serial(rows, inverse_norms, query)
+
+
+@njit(inline="always")
+def _cosine_similarity_row(rows, norms, query, query_norm, row_index):
+    denominator = norms[row_index] * query_norm
+    if denominator <= 0.0 or not np.isfinite(denominator):
+        return -np.inf
+    dot = 0.0
+    for dim in range(len(query)):
+        dot += np.float64(rows[row_index, dim]) * query[dim]
+    return max(-1.0, min(1.0, dot / denominator))
+
+
+@njit(cache=True)
+def cosine_similarities(rows, norms, query, query_norm, positions=None):
+    """Compute exact float64 cosine similarities for all rows or *positions*."""
+    count = len(rows) if positions is None else len(positions)
+    scores = np.full(count, -np.inf, dtype=np.float64)
+    if query_norm <= 0.0 or not np.isfinite(query_norm):
+        return scores
+    for index in range(count):
+        row_index = index if positions is None else positions[index]
+        scores[index] = _cosine_similarity_row(rows, norms, query, query_norm, row_index)
+    return scores
+
+
+@njit(cache=True)
+def winners(scores, limit):
+    """Return the indices of the *limit* highest scores (tie-broken by smaller index)."""
+    count = len(scores)
+    if limit <= 0 or count == 0:
+        return np.empty(0, dtype=np.intp)
+    if limit > count:
+        limit = count
+    heap = [(scores[index], -index) for index in range(limit)]
+    heapq.heapify(heap)
+    for index in range(limit, count):
+        if scores[index] > heap[0][0]:
+            heapq.heapreplace(heap, (scores[index], -index))
+    heap.sort(reverse=True)
+    return np.array([-position for _, position in heap], dtype=np.intp)
+
+
+def hamming_topk(rows, query, limit):
+    """Return exact top-*limit* row positions and Hamming distances."""
+    return _hamming_topk_impl(rows, query, limit, winners)
+
+
+def hamming_batch(rows, queries, limit):
+    """Return exact top-*limit* Hamming results for a batch of binary queries."""
+    return _hamming_batch_impl(rows, queries, limit, winners)
+
+
+# ---------------------------------------------------------------------------
+# Array-backed binary heaps (safe inside Numba prange without Python lists)
+# ---------------------------------------------------------------------------
+
+@njit(cache=True)
+def _sift_min_float32(scores, positions, heap_size, root):
+    while True:
+        left = 2 * root + 1
+        if left >= heap_size:
+            break
+        smallest = left
+        right = left + 1
+        if right < heap_size and scores[right] < scores[left]:
+            smallest = right
+        if scores[smallest] < scores[root]:
+            scores[root], scores[smallest] = scores[smallest], scores[root]
+            positions[root], positions[smallest] = positions[smallest], positions[root]
+            root = smallest
+        else:
+            break
+
+
+@njit(cache=True)
+def push_top_float32(best_scores, best_positions, filled, limit, score, position):
+    """Push *(score, position)* into a min-heap keeping the *limit* largest float32 scores."""
+    if filled < limit:
+        best_scores[filled] = score
+        best_positions[filled] = position
+        filled += 1
+        if filled == limit:
+            for index in range(limit // 2 - 1, -1, -1):
+                _sift_min_float32(best_scores, best_positions, limit, index)
+    elif score > best_scores[0]:
+        best_scores[0] = score
+        best_positions[0] = position
+        _sift_min_float32(best_scores, best_positions, limit, 0)
+    return filled
+
+
+@njit(cache=True)
+def _sift_min_float64(scores, positions, heap_size, root):
+    """Min-heap on (score, -position) so the lowest score or largest position sits at root."""
+    while True:
+        left = 2 * root + 1
+        if left >= heap_size:
+            break
+        worst = left
+        right = left + 1
+        if right < heap_size:
+            if scores[right] < scores[left] or (scores[right] == scores[left] and positions[right] > positions[left]):
+                worst = right
+        if scores[worst] < scores[root] or (scores[worst] == scores[root] and positions[worst] > positions[root]):
+            scores[root], scores[worst] = scores[worst], scores[root]
+            positions[root], positions[worst] = positions[worst], positions[root]
+            root = worst
+        else:
+            break
+
+
+@njit(cache=True)
+def _heapsort_descending_float64(scores, positions, count):
+    for end in range(count - 1, 0, -1):
+        scores[0], scores[end] = scores[end], scores[0]
+        positions[0], positions[end] = positions[end], positions[0]
+        _sift_min_float64(scores, positions, end, 0)
+
+
+@njit(cache=True)
+def exact_topk_into(rows, norms, query, query_norm, candidates, limit, out_positions, out_scores):
+    """Score sorted *candidates* in exact float64 cosine and write top-*limit* descending."""
+    candidate_count = len(candidates)
+    if candidate_count == 0 or limit <= 0:
+        return 0
+    retained = 0
+    for index in range(candidate_count):
+        row_index = candidates[index]
+        score = _cosine_similarity_row(rows, norms, query, query_norm, row_index)
+        if not np.isfinite(score):
+            continue
+        if retained < limit:
+            out_scores[retained] = score
+            out_positions[retained] = row_index
+            retained += 1
+            if retained == limit:
+                for heap_index in range(limit // 2 - 1, -1, -1):
+                    _sift_min_float64(out_scores, out_positions, limit, heap_index)
+        elif score > out_scores[0] or (score == out_scores[0] and row_index < out_positions[0]):
+            out_scores[0] = score
+            out_positions[0] = row_index
+            _sift_min_float64(out_scores, out_positions, limit, 0)
+    if retained < limit:
+        for heap_index in range(retained // 2 - 1, -1, -1):
+            _sift_min_float64(out_scores, out_positions, retained, heap_index)
+    _heapsort_descending_float64(out_scores, out_positions, retained)
+    return retained
+
+
+# ---------------------------------------------------------------------------
+# Quantization and norm helpers
+# ---------------------------------------------------------------------------
+
+@njit(cache=True)
+def quantize_int8(vector):
+    """Symmetrically quantize a unit-normalized vector into signed int8 [-127, 127]."""
+    squared_sum = 0.0
+    for value in vector:
+        component = np.float64(value)
+        squared_sum += component * component
+    norm = np.sqrt(squared_sum)
+    if norm == 0.0 or not np.isfinite(norm):
+        return np.zeros(len(vector), dtype=np.int8)
+    quantized = np.empty(len(vector), dtype=np.int8)
+    scale = 127.0 / norm
+    for dim in range(len(vector)):
+        rounded = np.rint(np.float64(vector[dim]) * scale)
+        quantized[dim] = np.int8(127.0 if rounded > 127.0 else (-127.0 if rounded < -127.0 else rounded))
+    return quantized
+
+
+@njit(cache=True)
+def _row_norms_serial(rows):
+    row_count = len(rows)
+    dimension_count = rows.shape[1]
+    norms = np.zeros(row_count, dtype=np.float64)
+    for row_index in range(row_count):
+        squared_sum = 0.0
+        for dim in range(dimension_count):
+            component = np.float64(rows[row_index, dim])
+            squared_sum += component * component
+        norm = np.sqrt(squared_sum)
+        if np.isfinite(norm) and norm > 0.0:
+            norms[row_index] = norm
+    return norms
+
+
+@njit(cache=True, parallel=True)
+def _row_norms_parallel(rows):
+    row_count = len(rows)
+    dimension_count = rows.shape[1]
+    norms = np.zeros(row_count, dtype=np.float64)
+    for row_index in prange(row_count):
+        squared_sum = 0.0
+        for dim in range(dimension_count):
+            component = np.float64(rows[row_index, dim])
+            squared_sum += component * component
+        norm = np.sqrt(squared_sum)
+        if np.isfinite(norm) and norm > 0.0:
+            norms[row_index] = norm
+    return norms
+
+
+def row_norms(rows):
+    """Compute exact float64 L2 norms for each row, returning 0.0 for invalid/zero rows."""
+    if parallel_enabled(len(rows) * rows.shape[1], _PAR_NORM_OPS):
+        return _row_norms_parallel(rows)
+    return _row_norms_serial(rows)

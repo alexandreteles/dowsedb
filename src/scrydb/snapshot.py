@@ -6,18 +6,9 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .core import Index, _CAST_EXPR, _PRECISIONS, _SNAPSHOT_ID
-
-
-def _copy_vectors(index, precision):
-    source = f"vec_documents_{precision}"
-    if index._table_exists(source):
-        table = f"scry_snapshot_{precision}"
-        index.conn.execute(f"CREATE TABLE {table}(id TEXT PRIMARY KEY, embedding BLOB NOT NULL)")
-        index.conn.execute(
-            f"INSERT INTO {table} SELECT d.id, v.embedding FROM {source} AS v "
-            "CROSS JOIN documents AS d WHERE d.rowid=v.rowid"
-        )
+from ._matrix import MATRIX_CLASSES
+from ._migration import SNAPSHOT_ID
+from .core import Index, _PRECISIONS
 
 
 class Snapshot(Index):
@@ -25,7 +16,7 @@ class Snapshot(Index):
 
     @classmethod
     def build(cls, index: Index, directory) -> None:
-        """Publish a read-only index to a new directory."""
+        """Publish all search data from one committed backup."""
         if isinstance(index, Snapshot):
             raise ValueError("Build snapshots from a writable Index, not an existing Snapshot")
         target = Path(directory).absolute()
@@ -38,19 +29,20 @@ class Snapshot(Index):
             stage = Path(tmp) / "generation"
             stage.mkdir()
             db = stage / "index.sqlite"
-            with closing(sqlite3.connect(db)) as destination:
-                index.conn.backup(destination)
-            # Build every derived table from the backup, even if the live writer moves on.
-            with Index.open(db, vec_ext_path=index._vec_ext_path) as frozen:
+            with closing(sqlite3.connect(db)) as copy:
+                index.conn.backup(copy)
+            with Index.open(db) as frozen, frozen.conn:
                 frozen.conn.execute("PRAGMA journal_mode=DELETE")
-                with frozen.conn:
-                    for precision in _PRECISIONS:
-                        _copy_vectors(frozen, precision)
-                    frozen.conn.execute(f"PRAGMA application_id={_SNAPSHOT_ID}")
+                for precision in _PRECISIONS:
+                    dim = frozen._dimension(f"vec_documents_{precision}")
+                    if dim is not None:
+                        MATRIX_CLASSES[precision].read(frozen.conn, dim, stage)
+                frozen.conn.execute(f"PRAGMA application_id={SNAPSHOT_ID}")
             stage.rename(target)
 
     def __init__(self, db_path, vec_ext_path="auto"):
         self.db_path = Path(db_path).resolve()
+        self._mapped: dict[str, object] = {}
         db = self.db_path / "index.sqlite"
         self.conn = sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)
         try:
@@ -58,9 +50,21 @@ class Snapshot(Index):
             if not self._is_snapshot():
                 raise ValueError("Open a generation published by Snapshot.build()")
             self.conn.execute(f"PRAGMA mmap_size={db.stat().st_size}")
+            self._open_vectors()
         except BaseException:
+            self._mapped.clear()
             self.conn.close()
             raise
 
-    def _candidate_source(self, table, precision):
-        return f"scry_snapshot_{precision} AS d", _CAST_EXPR[precision].replace("?", "d.embedding")
+    def _open_vectors(self) -> None:
+        for precision in _PRECISIONS:
+            dim = self._dimension(f"vec_documents_{precision}")
+            if dim is not None:
+                self._mapped[precision] = MATRIX_CLASSES[precision].open(self.db_path, dim)
+
+    def _matrix(self, precision: str, dim: int):
+        return self._mapped[precision]
+
+    def close(self) -> None:
+        self._mapped.clear()
+        super().close()

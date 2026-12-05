@@ -3,7 +3,7 @@ import sqlite3
 import numpy as np
 import pytest
 
-from scrydb import Index
+from scrydb import Index, MigrationRequiredError
 
 
 DIM = 16
@@ -160,11 +160,20 @@ def test_write_trec_and_to_dataframe(index, tmp_path):
 def test_snapshot_keeps_the_published_search_results(index, tmp_path):
     from scrydb import Snapshot
 
+    query = [1.0, 0.0001] + [0.0] * (DIM - 2)
+    index.index_documents([
+        {"id": "near", "text": "nearby", "emb": [1.0] + [0.0] * (DIM - 1)},
+        {"id": "match", "text": "exact", "emb": query},
+    ], store_int8_embeddings=True)
     options = dict(mode="hybrid", rerank="float")
     index.update_metadata({"d0": {"limit": float("inf")}})
     with pytest.raises(ValueError):
         index.update_metadata({"d0": {"tag": "x"}}, id_field="docid")
     expected = index.batch_search("q0", **options)
+    expected_by_precision = {
+        p: index.batch_search("q0", mode="semantic", precision=p)["q0"]
+        for p in ("binary", "int8", "float")
+    }
     snap_dir = tmp_path / "generations" / "first"
     Snapshot.build(index, snap_dir)
     index.update_metadata({"d0": {"reviewed": True}})
@@ -172,6 +181,10 @@ def test_snapshot_keeps_the_published_search_results(index, tmp_path):
     assert index.documents["d0"]["reviewed"] is True
 
     with Snapshot.open(snap_dir) as reader:
+        hit, = reader.search("", query_embedding=query, mode="semantic", precision="float", top_k=1)
+        assert hit.id == "match"
+        for precision, expected_hits in expected_by_precision.items():
+            assert reader.batch_search("q0", mode="semantic", precision=precision)["q0"] == expected_hits
         assert reader.documents["d0"]["limit"] == float("inf")
         assert reader.search("cats and dogs", query_embedding=_vec(0), **options) == expected["q0"]
         assert "reviewed" not in reader.documents["d0"]
@@ -183,18 +196,41 @@ def test_snapshot_keeps_the_published_search_results(index, tmp_path):
             reader.update_metadata({"d0": {"reviewed": False}})
 
 
+def test_conversion_preserves_search_and_later_updates(tmp_path):
+    import gzip
+    from pathlib import Path
+
+    old = tmp_path / "old.db"
+    fixture = Path(__file__).with_name("data") / "legacy.db.gz"
+    old.write_bytes(gzip.decompress(fixture.read_bytes()))
+    with pytest.raises(MigrationRequiredError, match=r"Index\.migrate"):
+        Index.open(old)
+
+    target = Index.migrate(old)
+    options = dict(mode="semantic", precision="float", top_k=1)
+    with Index.open(target) as reader, Index.open(target) as writer:
+        assert [hits[0].id for hits in reader.batch_search(**options).values()] == ["a", "b"]
+        writer.index_documents([{"id": "a", "text": "revised", "emb": _vec(1)},
+                                {"id": "c", "text": "gamma", "emb": _vec(0)}])
+        assert reader.batch_search(**options)["q"][0].id == "c"
+        assert [h.id for h in reader.search("revised", mode="lexical")] == ["a"]
+    assert old.read_bytes() == gzip.decompress(fixture.read_bytes())
+
+
 def test_rerank_trec_scores_and_query_edge_cases(tmp_path):
     with Index.open(tmp_path / "edge.db") as idx:
         idx.index_documents([
-            {"id": "d1", "text": "42 alpha", "emb": [8, -1, 1, 1, 1, 1, 1, 1]},
+            {"id": "z", "text": "42 alpha", "emb": [8, -1, 1, 1, 1, 1, 1, 1]},
+            {"id": "a", "text": "42 tie", "emb": [8, -1, 1, 1, 1, 1, 1, 1]},
             {"id": "d2", "text": "42 beta", "emb": [1, 8, 1, 1, 1, 1, 1, 1]},
             {"id": "dzero", "text": "42 zero", "emb": [0] * 8},
         ])
         idx.index_queries([{"id": "q", "text": 42, "emb": [8, 1, 1, 1, 1, 1, 1, 1]}])
 
-        # Non-string stored query text and zero-vector document during lexical -> float rerank.
-        reranked = idx.batch_search("q", mode="lexical", rerank="float", top_k=2)["q"]
-        assert [r.id for r in reranked] == ["d1", "d2"]
+        # Tie-breaking by external ID is consistent across full search and reranking.
+        assert idx.batch_search("q", mode="semantic", precision="float", top_k=1)["q"][0].id == "a"
+        reranked = idx.batch_search("q", mode="lexical", rerank="float", top_k=3)["q"]
+        assert [r.id for r in reranked] == ["a", "z", "d2"]
 
         # Descending-precision rerank writes the rerank score (non-increasing) in TREC output.
         run = idx.batch_search("q", mode="semantic", precision="float", rerank="binary", top_k=2)
@@ -202,3 +238,69 @@ def test_rerank_trec_scores_and_query_edge_cases(tmp_path):
         run.write_trec(out)
         trec_scores = [float(line.split()[4]) for line in out.read_text().strip().splitlines()]
         assert trec_scores[0] >= trec_scores[1]
+
+    # Non-multiple-of-8 binary indexes enforce their true dimension.
+    with Index.open(tmp_path / "dim10.db") as idx:
+        idx.index_documents([{"id": "d1", "text": "a", "emb": [1.0] * 10}], store_full_embeddings=False)
+        with pytest.raises(sqlite3.DatabaseError):
+            idx.index_documents([{"id": "d2", "text": "b", "emb": [1.0] * 11}], store_full_embeddings=False)
+        with pytest.raises(sqlite3.DatabaseError):
+            idx.search("", query_embedding=[1.0] * 11, mode="semantic", precision="binary")
+
+
+def test_large_snapshot_exact_and_nprobe_search(tmp_path):
+    from scrydb import Snapshot
+
+    rng = np.random.default_rng(0)
+    n_docs = 4200
+    vecs = rng.standard_normal((n_docs, DIM)).astype(np.float32)
+    # Scatter exact ties across document IDs to verify deterministic ascending-ID tie-breaking.
+    for i in range(50, n_docs, 200):
+        vecs[i] = vecs[50]
+    docs = [{"id": f"d{i:04d}", "text": f"doc {i}", "emb": vecs[i]} for i in range(n_docs)]
+    queries = [
+        {"id": "q0", "text": "q0", "emb": vecs[50]},
+        {"id": "q1", "text": "q1", "emb": -vecs[50]},
+        {"id": "q2", "text": "q2", "emb": rng.standard_normal(DIM).astype(np.float32)},
+        {"id": "q3", "text": "q3", "emb": rng.standard_normal(DIM).astype(np.float32)},
+    ]
+
+    db_path = tmp_path / "large.db"
+    snap_dir = tmp_path / "large_snap"
+    with Index.open(db_path) as idx:
+        idx.index_documents(docs, batch_size=1000)
+        idx.index_queries(queries)
+        expected = idx.batch_search(mode="semantic", precision="float", top_k=10, include_documents=False)
+        Snapshot.build(idx, snap_dir)
+
+    with Snapshot.open(snap_dir) as reader:
+        # Default exact search (single & batch) matches live Index bit-for-bit, including ties.
+        exact_batch = reader.batch_search(mode="semantic", precision="float", top_k=10, include_documents=False)
+        assert exact_batch == expected
+        for q in queries:
+            exact_one = reader.search("", query_embedding=q["emb"], mode="semantic", precision="float", top_k=10)
+            assert [(h.id, h.cosine_similarity) for h in exact_one] == [
+                (h.id, h.cosine_similarity) for h in expected[q["id"]]
+            ]
+        # nprobe >= cluster count matches exact search.
+        full_probe = reader.batch_search(
+            mode="semantic", precision="float", top_k=10, include_documents=False, nprobe=10_000
+        )
+        assert full_probe == expected
+        # Approximate nprobe returns sorted hits and agrees between single and batch search.
+        approx_batch = reader.batch_search(
+            mode="semantic", precision="float", top_k=10, include_documents=False, nprobe=4
+        )
+        for q in queries:
+            approx_one = reader.search(
+                "", query_embedding=q["emb"], mode="semantic", precision="float", top_k=10, nprobe=4
+            )
+            assert approx_one
+            assert [(h.id, h.cosine_similarity) for h in approx_one] == [
+                (h.id, h.cosine_similarity) for h in approx_batch[q["id"]]
+            ]
+        for bad in (0, -1, True):
+            with pytest.raises(ValueError):
+                reader.search("", query_embedding=queries[0]["emb"], mode="semantic", precision="float", nprobe=bad)
+            with pytest.raises(ValueError):
+                reader.batch_search(mode="semantic", precision="float", nprobe=bad)

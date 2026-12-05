@@ -3,11 +3,6 @@
 # ---------------------------------------------------------------------------
 # scrydb — containerized, install-free image
 #
-# Vector search is powered by the `sqlite-vec` PyPI package, which ships
-# prebuilt wheels for Linux/macOS/Windows — no C compiler or SQLite dev
-# headers needed at install time, so this is a plain single-stage `pip
-# install` image.
-#
 # The image bundles the `scrydb` CLI (src/scrydb/cli.py) as its entrypoint,
 # so no local Python install is needed to index or search:
 #
