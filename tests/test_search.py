@@ -54,6 +54,108 @@ def test_highlight_marks_matches_in_the_document_text(index):
 
 def test_lexical_search_empty_query_returns_nothing(index):
     assert index.search("???", mode="lexical") == []
+    assert index.search("cats", mode="lexical", top_k=0) == []
+
+
+def test_tantivy_no_fts5_tables_unicode_and_sidecar_rebuild(tmp_path):
+    import shutil
+
+    db_path = tmp_path / "uni.db"
+    body = "Paul’s café — great programming in Lisp! Final Lisp note."
+    with Index.open(db_path) as idx:
+        idx.index_documents(
+            [{"id": "u1", "body": body}, {"id": "u2", "body": "completely unrelated text"}],
+            text_field="body",
+        )
+        # No SQLite FTS5 shadow tables exist.
+        fts_tables = idx.conn.execute(
+            "SELECT name FROM sqlite_master WHERE name LIKE '%fts%'"
+        ).fetchall()
+        assert fts_tables == []
+
+        # Exact UTF-8 highlight and custom-tag snippet work with custom text_field.
+        hl = idx.highlight("lisp", pre="<mark>", post="</mark>")[0]
+        assert hl.id == "u1"
+        assert hl.highlight == body.replace("Lisp", "<mark>Lisp</mark>")
+
+        snip = idx.snippet("lisp", pre="[", post="]", ellipsis="~", max_tokens=5)[0]
+        assert snip.id == "u1"
+        assert "[Lisp]" in snip.snippet
+
+        # raw=True supports Tantivy/Lucene phrase syntax.
+        assert [r.id for r in idx.search('"programming in lisp"', mode="lexical", raw=True)] == ["u1"]
+
+    # Deleting the sidecar simulates opening a freshly synced Turso replica or copied .db file.
+    shutil.rmtree(tmp_path / "uni.db.tantivy")
+    with Index.open(db_path) as idx:
+        hits = idx.search("program lisp", mode="lexical")
+        assert [h.id for h in hits] == ["u1"]
+
+
+def test_deferred_flush_batch_warm_writer_wal_and_threads(tmp_path):
+    db_path = tmp_path / "write_opts.db"
+    with Index.open(db_path, wal=True, lexical_threads=2) as idx:
+        assert idx.conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert idx.conn.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
+
+        # Default deferred flushing buffers 1-by-1 upserts and deduplicates before lexical read.
+        idx.index_documents([{"id": "d0", "text": "first draft alpha", "emb": _vec(0)}])
+        idx.index_documents([{"id": "d0", "text": "second draft beta", "emb": _vec(0)}])
+        idx.index_documents([{"id": "d1", "text": "third draft gamma", "emb": _vec(1)}])
+        assert idx.search("alpha", mode="lexical") == []
+        assert [h.id for h in idx.search("beta", mode="lexical")] == ["d0"]
+        assert [h.id for h in idx.search("gamma", mode="lexical")] == ["d1"]
+
+        # Index.batch() groups multiple writes atomically (rollback discards both SQLite and Tantivy).
+        with pytest.raises(sqlite3.DatabaseError):
+            with idx.batch():
+                idx.index_documents([{"id": "d_ok", "text": "rolled back token", "emb": _vec(2)}])
+                idx.index_documents([{"id": "d_bad", "text": "bad dim", "emb": _vec(3) * 2}])
+        assert "d_ok" not in idx.documents
+        assert idx.search("rolled", mode="lexical") == []
+
+        with idx.batch():
+            idx.index_documents([{"id": "d2", "text": "batched delta", "emb": _vec(2)}])
+            idx.index_documents([{"id": "d3", "text": "batched epsilon", "emb": _vec(3)}])
+        assert {h.id for h in idx.search("batched", mode="lexical")} == {"d2", "d3"}
+
+        # warm_writer() keeps a reusable Tantivy writer across interleaved write + lexical reads.
+        with idx.warm_writer():
+            idx.index_documents([{"id": "d4", "text": "interleaved zeta", "emb": _vec(4)}])
+            assert [h.id for h in idx.search("zeta", mode="lexical")] == ["d4"]
+            idx.index_documents([{"id": "d5", "text": "interleaved eta", "emb": _vec(5)}])
+            assert [h.id for h in idx.search("eta", mode="lexical")] == ["d5"]
+        assert idx._lexical._writer is None
+
+        # Multi-batch bulk_session absorbs pending docs, updates duplicate IDs across batches,
+        # and self-heals cleanly if a later batch fails.
+        idx.index_documents([{"id": "d6", "text": "pending theta", "emb": _vec(6)}])
+        bulk_docs = [{"id": f"b{i}", "text": f"bulkdoc {i}", "emb": _vec(i)} for i in range(12)]
+        bulk_docs.append({"id": "b0", "text": "bulkdoc updated omega", "emb": _vec(0)})
+        idx.index_documents(bulk_docs, batch_size=5)
+        assert [h.id for h in idx.search("theta", mode="lexical")] == ["d6"]
+        assert [h.id for h in idx.search("omega", mode="lexical")] == ["b0"]
+
+        # Multi-batch failure after batch 1 commits to SQLite leaves Tantivy self-healing on next read.
+        bad_stream = [
+            {"id": "ok1", "text": "survived kappa", "emb": _vec(1)},
+            {"id": "ok2", "text": "survived lambda", "emb": _vec(2)},
+            {"id": "bad3", "text": "bad", "emb": [1.0, 2.0]},
+        ]
+        with pytest.raises(sqlite3.DatabaseError):
+            idx.index_documents(bad_stream, batch_size=2)
+        assert [h.id for h in idx.search("kappa", mode="lexical")] == ["ok1"]
+
+        # Large Index.batch() (>= 256 docs) commits in one bulk Tantivy session.
+        with idx.batch():
+            idx.index_documents(
+                [{"id": f"lb{i}", "text": f"largebatch token{i}", "emb": _vec(i)} for i in range(260)],
+                batch_size=100,
+            )
+        assert [h.id for h in idx.search("token259", mode="lexical")] == ["lb259"]
+
+    with pytest.raises(ValueError, match="lexical_threads"):
+        Index.open(db_path, lexical_threads=0)
 
 
 @pytest.mark.parametrize("precision", ["binary", "int4", "int8", "int16", "float"])

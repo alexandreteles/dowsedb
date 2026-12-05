@@ -17,6 +17,29 @@ def vector_dimension(conn, table: str) -> "int | None":
     return row[0] if row else None
 
 
+def encode_batch(matrix: np.ndarray, precision: str) -> "list[bytes]":
+    """Encode a validated 2-D float32 vector matrix into per-row SQLite BLOBs."""
+    if precision == "binary":
+        encoded = np.packbits(matrix > 0, axis=1, bitorder="little")
+    elif precision == "int4":
+        from ..vector.int4 import quantize_int4_batch
+
+        encoded = quantize_int4_batch(matrix)
+    elif precision == "int8":
+        from ..vector.kernels import quantize_int8_batch
+
+        encoded = quantize_int8_batch(matrix)
+    elif precision == "int16":
+        from ..vector.kernels import quantize_int16_batch
+
+        encoded = quantize_int16_batch(matrix)
+    else:
+        encoded = np.ascontiguousarray(matrix, dtype=np.float32)
+    raw = memoryview(encoded).cast("B")
+    stride = encoded.shape[1] * encoded.dtype.itemsize
+    return [bytes(raw[offset:offset + stride]) for offset in range(0, len(raw), stride)]
+
+
 def encode(vector: np.ndarray, precision: str) -> bytes:
     if precision == "binary":
         return np.packbits(vector > 0, bitorder="little").tobytes()
@@ -45,14 +68,21 @@ def byte_size(precision: str, dim: int) -> int:
     }[precision]
 
 
-def batch_dimension(rows) -> int:
+def batch_matrix(rows) -> tuple[int, np.ndarray]:
+    """Validate an embedding batch and pack it into one contiguous ``(N, dim)`` float32 array."""
     dim = rows[0][1].size
-    for _, vector in rows:
-        if vector.ndim != 1 or not 1 <= vector.size <= 8192 or not np.isfinite(vector).all():
+    if not 1 <= dim <= 8192:
+        raise ValueError("Expected a finite, one-dimensional embedding with 1 to 8192 components")
+    matrix = np.empty((len(rows), dim), dtype=np.float32)
+    for index, (_, vector) in enumerate(rows):
+        if vector.ndim != 1 or not 1 <= vector.size <= 8192:
             raise ValueError("Expected a finite, one-dimensional embedding with 1 to 8192 components")
         if vector.size != dim:
             raise sqlite3.OperationalError("Dimension mismatch within embedding batch")
-    return dim
+        matrix[index] = vector
+    if not np.isfinite(matrix).all():
+        raise ValueError("Expected a finite, one-dimensional embedding with 1 to 8192 components")
+    return dim, matrix
 
 
 def create(conn, table: str, precision: str, dim: int) -> None:

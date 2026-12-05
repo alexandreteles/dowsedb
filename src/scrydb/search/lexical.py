@@ -1,4 +1,4 @@
-"""Lexical FTS5/BM25 ranking, snippets, highlighting, RRF fusion, and result materialization."""
+"""Lexical Tantivy/BM25 ranking, snippets, highlighting, RRF fusion, and result materialization."""
 from __future__ import annotations
 
 import re
@@ -7,9 +7,20 @@ import sqlite3
 from ..models import SearchResult
 from ..storage.sqlite import chunks
 
-# Allowlist, not a blocklist: keep only word characters as terms and
-# discard everything else. Nothing outside \w ever reaches the FTS5 query string.
+# Allowlist, not a blocklist: keep only word characters so arbitrary user
+# text never triggers query parser syntax errors.
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
+
+__all__ = [
+    "as_or_query",
+    "highlight",
+    "lexical_rank",
+    "materialize_results",
+    "quote_term",
+    "reciprocal_rank_fusion",
+    "snippet",
+    "terms",
+]
 
 
 def terms(text: str) -> "list[str]":
@@ -17,98 +28,161 @@ def terms(text: str) -> "list[str]":
 
 
 def quote_term(term: str) -> str:
-    """Turn *term* into an FTS5 double-quoted string literal."""
+    """Turn *term* into a Tantivy double-quoted string literal."""
     return '"' + term.replace('"', '""') + '"'
 
 
 def as_or_query(text: str) -> str:
-    """Turn arbitrary free-form text into a safe FTS5 MATCH expression
-    that OR-matches any of its words."""
+    """Turn arbitrary free-form text into a safe Tantivy OR query expression."""
     extracted = terms(text)
     if not extracted:
-        return ""  # MATCH '' is itself a syntax error — caller must check
+        return ""
     return " OR ".join(quote_term(term) for term in extracted)
+
+
+def _parse_query(index, query: str, *, raw: bool):
+    expr = query.strip() if raw else as_or_query(query)
+    if not expr:
+        return None
+    return index.parse_query(expr, ["text"])
+
+
+def _prepare_markup(conn: sqlite3.Connection, lexical_store, decode_payload, query: str, limit: int):
+    if limit <= 0:
+        return None
+    index = lexical_store.ensure_synced(conn, decode_payload)
+    parsed = _parse_query(index, query, raw=False)
+    if parsed is None:
+        return None
+    searcher = index.searcher()
+    if searcher.num_docs == 0:
+        return None
+    hits = searcher.search(parsed, limit).hits
+    if not hits:
+        return None
+    doc_ids = [searcher.doc(addr).get_first("id") for _, addr in hits]
+    return searcher, parsed, lexical_store.schema, doc_ids
+
+
+def _render_spans(raw_bytes: bytes, spans: "list[tuple[int, int]]", pre: str, post: str) -> str:
+    if not spans:
+        return raw_bytes.decode("utf-8")
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start < cursor or end > len(raw_bytes):
+            continue
+        parts.append(raw_bytes[cursor:start].decode("utf-8"))
+        parts.append(pre)
+        parts.append(raw_bytes[start:end].decode("utf-8"))
+        parts.append(post)
+        cursor = end
+    parts.append(raw_bytes[cursor:].decode("utf-8"))
+    return "".join(parts)
 
 
 def lexical_rank(
     conn: sqlite3.Connection,
+    lexical_store,
+    decode_payload,
     query: str,
     limit: int,
-    text_weight: float = 0.9,
     raw: bool = False,
 ):
-    match_expr = query if raw else as_or_query(query)
-    if not match_expr:
+    if limit <= 0:
         return []
-    cursor = conn.execute(
-        """
-        SELECT d.id, bm25(documents_fts, 0.0, ?) AS score
-        FROM documents_fts JOIN documents d ON d.rowid = documents_fts.rowid
-        WHERE documents_fts MATCH ?
-        ORDER BY score, d.id LIMIT ?
-        """,
-        (text_weight, match_expr, limit),
-    )
-    # FTS5's bm25() is lower-is-better; negate so "higher is better"
-    # holds for every ranker's score, matching cosine/rrf.
-    return [(doc_id, {"score": -score}) for doc_id, score in cursor.fetchall()]
+    index = lexical_store.ensure_synced(conn, decode_payload)
+    parsed = _parse_query(index, query, raw=raw)
+    if parsed is None:
+        return []
+    searcher = index.searcher()
+    if searcher.num_docs == 0:
+        return []
+    hits = searcher.search(parsed, limit).hits
+    ranked = [(searcher.doc(addr).get_first("id"), float(score)) for score, addr in hits]
+    # Deterministic tie-breaking by ascending external ID on equal BM25 scores.
+    ranked.sort(key=lambda item: (-item[1], item[0]))
+    return [(doc_id, {"score": score}) for doc_id, score in ranked]
 
 
 def snippet(
     conn: sqlite3.Connection,
+    lexical_store,
     decode_payload,
     query: str,
-    column: int = -1,
     pre: str = "<b>",
     post: str = "</b>",
     ellipsis: str = "...",
     max_tokens: int = 30,
     limit: int = 20,
 ) -> "list[SearchResult]":
-    """Short fragments of matching documents with match markup, via SQLite's ``snippet()``."""
-    bounded_tokens = max(1, min(int(max_tokens), 64))
-    match_expr = as_or_query(query)
-    if not match_expr:
+    """Short fragments of matching documents with match markup, via Tantivy's ``SnippetGenerator``."""
+    import tantivy
+
+    from ..storage import sqlite as sqlite_store
+
+    prepared = _prepare_markup(conn, lexical_store, decode_payload, query, limit)
+    if prepared is None:
         return []
-    cursor = conn.execute(
-        """
-        SELECT d.id, d.payload, snippet(documents_fts, ?, ?, ?, ?, ?) AS snippet_text
-        FROM documents_fts JOIN documents d ON d.rowid = documents_fts.rowid
-        WHERE documents_fts MATCH ? LIMIT ?
-        """,
-        (column, pre, post, ellipsis, bounded_tokens, match_expr, limit),
-    )
-    return [
-        SearchResult(id=doc_id, snippet=snippet_text, document=decode_payload(payload))
-        for doc_id, payload, snippet_text in cursor.fetchall()
-    ]
+    searcher, parsed, schema, doc_ids = prepared
+    docs = sqlite_store.document_texts_for_ids(conn, doc_ids, decode_payload)
+    generator = tantivy.SnippetGenerator.create(searcher, parsed, schema, "text")
+    generator.set_max_num_chars(max(1, min(int(max_tokens), 64)) * 6)
+
+    results = []
+    for doc_id in doc_ids:
+        if doc_id not in docs:
+            continue
+        payload, text = docs[doc_id]
+        snip = generator.snippet_from_doc(tantivy.Document(text=text))
+        rendered = _render_spans(
+            snip.fragment().encode("utf-8"),
+            [(span.start, span.end) for span in snip.highlighted()],
+            pre,
+            post,
+        )
+        frag_range = snip.fragment_range()
+        if frag_range.start > 0:
+            rendered = ellipsis + rendered
+        if frag_range.end < len(text.encode("utf-8")):
+            rendered = rendered + ellipsis
+        results.append(SearchResult(id=doc_id, snippet=rendered, document=payload))
+    return results
 
 
 def highlight(
     conn: sqlite3.Connection,
+    lexical_store,
     decode_payload,
     query: str,
-    column: int = 1,
     pre: str = "<b>",
     post: str = "</b>",
     limit: int = 20,
 ) -> "list[SearchResult]":
-    """Full text with match markup. FTS column 1 contains the document text; column 0 its unindexed ID."""
-    match_expr = as_or_query(query)
-    if not match_expr:
+    """Full document text with match markup."""
+    import tantivy
+
+    from ..storage import sqlite as sqlite_store
+
+    prepared = _prepare_markup(conn, lexical_store, decode_payload, query, limit)
+    if prepared is None:
         return []
-    cursor = conn.execute(
-        """
-        SELECT d.id, d.payload, highlight(documents_fts, ?, ?, ?) AS highlighted_text
-        FROM documents_fts JOIN documents d ON d.rowid = documents_fts.rowid
-        WHERE documents_fts MATCH ? LIMIT ?
-        """,
-        (column, pre, post, match_expr, limit),
-    )
-    return [
-        SearchResult(id=doc_id, highlight=highlighted_text, document=decode_payload(payload))
-        for doc_id, payload, highlighted_text in cursor.fetchall()
-    ]
+    searcher, parsed, schema, doc_ids = prepared
+    docs = sqlite_store.document_texts_for_ids(conn, doc_ids, decode_payload)
+    generator = tantivy.SnippetGenerator.create(searcher, parsed, schema, "text")
+
+    results = []
+    for doc_id in doc_ids:
+        if doc_id not in docs:
+            continue
+        payload, text = docs[doc_id]
+        raw_bytes = text.encode("utf-8")
+        generator.set_max_num_chars(max(16, len(raw_bytes) + 64))
+        snip = generator.snippet_from_doc(tantivy.Document(text=text))
+        base = snip.fragment_range().start
+        spans = [(base + span.start, base + span.end) for span in snip.highlighted()]
+        results.append(SearchResult(id=doc_id, highlight=_render_spans(raw_bytes, spans, pre, post), document=payload))
+    return results
 
 
 def reciprocal_rank_fusion(lexical, semantic, rrf_k: int):
