@@ -393,7 +393,9 @@ def test_unified_sidecar_delta_overlay_readonly_cache_dir_and_optimize(tmp_path)
             assert reader.search("concurrent paper 7")[0].id == "live_7"
             assert reader.search("", query_embedding=_vec(107), mode="semantic", precision="int16", top_k=1)[0].id == "live_7"
 
-        # 4. optimize() compacted to a single latest generation and pruned old generations.
+        # 4. optimize() compacts to the latest generation; once idx releases its older mmap,
+        #    obsolete generations are pruned cleanly (including on Windows).
+        idx.optimize()
         assert len(list((custom_cache / "vectors").glob("int16-v*"))) == 1
 
         # Auto-compaction triggers once delta edits exceed the overlay threshold.

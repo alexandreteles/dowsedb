@@ -29,19 +29,23 @@ def _delta_limit(base_count: int) -> int:
 
 
 def _close_memmap(array, *, flush: bool = False) -> None:
-    if not isinstance(array, np.memmap):
-        return
-    if flush:
-        try:
-            array.flush()
-        except Exception:
-            pass
-    mapping = getattr(array, "_mmap", None)
-    if mapping is not None:
-        try:
-            mapping.close()
-        except Exception:
-            pass
+    seen: set[int] = set()
+    while array is not None and id(array) not in seen:
+        seen.add(id(array))
+        if isinstance(array, np.memmap):
+            if flush:
+                try:
+                    array.flush()
+                except Exception:
+                    pass
+            mapping = getattr(array, "_mmap", None)
+            if mapping is not None:
+                try:
+                    mapping.close()
+                except Exception:
+                    pass
+            return
+        array = getattr(array, "base", None)
 
 
 def _close_matrix(matrix, *, flush: bool = False) -> None:
