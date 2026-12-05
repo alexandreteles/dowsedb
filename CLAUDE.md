@@ -19,7 +19,7 @@ python -m build && twine check --strict dist/*   # what CI's build job runs
 docker build -t scrydb .                          # add --build-arg EXTRAS=all for dense search
 ```
 
-CI (`.github/workflows/ci.yml`) installs the **built package**, not the source tree (`pip install ".[eval,test]"`), across Python 3.9–3.13 on Linux/macOS/Windows. Two consequences: code must stay 3.9-compatible (`from __future__ import annotations` plus quoted `"str | None"` annotations everywhere — follow that convention), and anything the package needs at runtime must be declared in `pyproject.toml`/`MANIFEST.in`, not merely present in the repo.
+CI (`.github/workflows/ci.yml`) installs the **built package**, not the source tree (`pip install ".[eval,test]"`), across Python 3.11–3.15 on Linux/macOS/Windows (defaulting to Python 3.15 via `.python-version`). Two consequences: code must stay 3.11-compatible (`from __future__ import annotations` everywhere), and anything the package needs at runtime must be declared in `pyproject.toml`/`MANIFEST.in`, not merely present in the repo.
 
 Releases are tag-driven (`v*` → PyPI via trusted publishing); the workflow hard-fails if the tag doesn't match `project.version` in `pyproject.toml`, so bump the version in the same commit you tag.
 
@@ -55,7 +55,7 @@ Invariants worth preserving:
 
 ### Extension loading
 
-Dense search uses pure SQLite tables and Numba; no loadable SQLite extension is required. `Index.open(..., vec_ext_path=None)` remains accepted for backward compatibility.
+Dense search uses SQLite tables and Numba; IVF snapshot clustering lazily uses `faiss-cpu`'s spherical e-means, and no loadable SQLite extension is required. `Index.open(..., vec_ext_path=None)` remains accepted for backward compatibility.
 
 ### Model plug-in point
 
