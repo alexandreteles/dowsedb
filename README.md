@@ -216,6 +216,11 @@ IVF sidecar (`>= 4,096` docs) activates.
 
 \*Original `scrydb 0.2.0` retrieved only `top_k` first-stage binary candidates before reranking (leaving Recall@10 equal to raw binary); `dowsedb` retrieves `rerank_depth=200` candidates, raising `binary >> int16` / `binary >> float` to 99.3% Recall@10 (98.5% at 10×). For corpora with `>= 4,096` docs (10× above), passing `nprobe=16` on `dowsedb` `int16` lowers latency to **0.22 ms/q** single (**0.13 ms/q** batch) while retaining **100.0% Recall@10** (matching exact `int16` and `float` at 10×).
 
+**Choosing a precision:**
+- **Small corpora (up to a few thousand chunks)**: direct `precision="int16"` gives exact 100% Recall@10 and is faster than two-stage `binary >> int16`, since 2-stage candidate lookup overhead outweighs the cheaper 1-bit scan at small sizes.
+- **Medium/large corpora (`>= 4,096` chunks)**: `binary >> int16` (`precision="binary", rerank=True`) pulls ahead of exact `int16` while keeping ~98.5–99.3% Recall@10 (and scales best as the corpus grows); alternatively, `precision="int16"` with `nprobe=16` uses IVF probing for even lower latency with near-exact recall.
+- **Tight storage budgets**: opt into `int8` (~95% Recall@10, half the size of `int16`) or `int4` (~85% Recall@10, a quarter of `int16`) for single-stage cosine search.
+
 **Indexing & storage (10×, 6,670 chunks, default settings):**
 
 | Engine | Bulk Index | `optimize()` (Tantivy + IVF) | Syncable DB | Rebuildable Sidecar |
