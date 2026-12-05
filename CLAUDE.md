@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-`scrydb` is a Python library + CLI for lexical (Tantivy/BM25), semantic (Numba exact search over SQLite), and hybrid (RRF) search where raw documents, queries, and embeddings live in SQLite (or opt-in `libsql`) paired with a local Tantivy full-text sidecar directory. It targets Information Retrieval benchmarking (TREC run files) as much as interactive use.
+`dowsedb` is a Python library + CLI for lexical (Tantivy/BM25), semantic (Numba exact search over SQLite), and hybrid (RRF) search where raw documents, queries, and embeddings live in SQLite (or opt-in `libsql`) paired with a local Tantivy full-text sidecar directory. It targets Information Retrieval benchmarking (TREC run files) as much as interactive use.
 
 ## Commands
 
@@ -13,10 +13,10 @@ uv venv && uv pip install -e ".[all]"   # or: python -m venv .venv && pip instal
 uv run pytest                           # full suite
 uv run pytest tests/test_search.py::test_hybrid_search_combines_lexical_and_semantic
 uv run pytest -k "semantic and rerank"
-uv run python -m scrydb.cli --help      # CLI without reinstalling
+uv run python -m dowsedb.cli --help      # CLI without reinstalling
 
 python -m build && twine check --strict dist/*   # what CI's build job runs
-docker build -t scrydb .                          # add --build-arg EXTRAS=all for dense search
+docker build -t dowsedb .                          # add --build-arg EXTRAS=all for dense search
 ```
 
 CI (`.github/workflows/ci.yml`) installs the **built package**, not the source tree (`pip install ".[eval,test]"`), across Python 3.11–3.15 on Linux/macOS/Windows (defaulting to Python 3.15 via `.python-version`). Two consequences: code must stay 3.11-compatible (`from __future__ import annotations` everywhere), and anything the package needs at runtime must be declared in `pyproject.toml`/`MANIFEST.in`, not merely present in the repo.
@@ -25,7 +25,7 @@ Releases are tag-driven (`v*` → PyPI via trusted publishing); the workflow har
 
 ## Architecture
 
-Core packages and modules: `src/scrydb/core.py` (`Index` public facade), `src/scrydb/models.py` (`SearchResult`, `Run`, `SentenceEmbedding`), `src/scrydb/snapshot.py` (`Snapshot` read-only mapped generations), `src/scrydb/storage/` (`sqlite.py`, `analyzers.py`, `lexical.py`, `tables.py`, `vectors.py`, `indexing.py`), `src/scrydb/search/` (`precision.py`, `lexical.py`, `queries.py`, `pipeline.py`), `src/scrydb/vector/` (`parallel.py`, `kernels.py`, `int4.py`, `packed.py`, `hamming.py`, `ivf.py`, `ivf_build.py`, `ivf_search.py`, `matrix.py`), `src/scrydb/cli.py` (thin argparse wrapper), and `src/scrydb/__init__.py` (re-exports `Index`, `Run`, `SearchResult`, `SentenceEmbedding`, `Snapshot`).
+Core packages and modules: `src/dowsedb/core.py` (`Index` public facade), `src/dowsedb/models.py` (`SearchResult`, `Run`, `SentenceEmbedding`), `src/dowsedb/snapshot.py` (`Snapshot` read-only mapped generations), `src/dowsedb/storage/` (`sqlite.py`, `analyzers.py`, `lexical.py`, `tables.py`, `vectors.py`, `indexing.py`), `src/dowsedb/search/` (`precision.py`, `lexical.py`, `queries.py`, `pipeline.py`), `src/dowsedb/vector/` (`parallel.py`, `kernels.py`, `int4.py`, `packed.py`, `hamming.py`, `ivf.py`, `ivf_build.py`, `ivf_search.py`, `matrix.py`), `src/dowsedb/cli.py` (thin argparse wrapper), and `src/dowsedb/__init__.py` (re-exports `Index`, `Run`, `SearchResult`, `SentenceEmbedding`, `Snapshot`).
 
 ### The precision abstraction
 
@@ -37,8 +37,8 @@ Each stored precision has a score field: `hamming_distance` (`binary`), `int4_si
 
 - `documents` — `(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, text_field TEXT NOT NULL DEFAULT 'text', lang_field TEXT NOT NULL DEFAULT 'lang')`, the full row as JSON
 - `queries` — `(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, text_field TEXT NOT NULL DEFAULT 'text')`, the full row as JSON
-- `scry_meta` — `(key TEXT PRIMARY KEY, value TEXT NOT NULL)`, tracking `lexical_version` and `lexical_config` to keep the Tantivy sidecar synchronized with SQLite (no SQLite FTS5 shadow tables)
-- `scry_vectors` — `(name TEXT PRIMARY KEY, dim INTEGER NOT NULL)`, recording each vector table's true dimension
+- `dowse_meta` — `(key TEXT PRIMARY KEY, value TEXT NOT NULL)`, tracking `lexical_version` and `lexical_config` to keep the Tantivy sidecar synchronized with SQLite (no SQLite FTS5 shadow tables)
+- `dowse_vectors` — `(name TEXT PRIMARY KEY, dim INTEGER NOT NULL)`, recording each vector table's true dimension
 - `vec_{documents,queries}_{binary,int4,int8,int16,float}` — created **lazily** by `ensure_vector_table` on first vector of that precision, because the dimension isn't known until then. A table's dim is fixed by whichever call created it.
 
 Vector rows share the payload `rowid` — keep that rowid stable when updating a document or query. Tantivy indexes `id` (raw, stored), `text` (multilingual folded or configured Snowball/custom analyzer, `stored=False`), `text_cjk` (populated lazily for spaceless CJK/Southeast Asian and Indic scripts), and optional per-language stemmed `text_<lang>` fields in `<db>.tantivy/` (or `tantivy/` inside a `Snapshot` directory, or in-memory for `:memory:`).
@@ -56,7 +56,7 @@ Invariants worth preserving:
 
 ### Extension loading
 
-Dense search uses SQLite tables and Numba; IVF snapshot clustering lazily uses `faiss-cpu`'s spherical e-means, and no loadable SQLite extension is required. Stdlib `sqlite3` is the default database driver; `backend="libsql"` (optional extra `[libsql]`) and `conn=` injection are handled through DB-API helpers in `src/scrydb/storage/sqlite.py`.
+Dense search uses SQLite tables and Numba; IVF snapshot clustering lazily uses `faiss-cpu`'s spherical e-means, and no loadable SQLite extension is required. Stdlib `sqlite3` is the default database driver; `backend="libsql"` (optional extra `[libsql]`) and `conn=` injection are handled through DB-API helpers in `src/dowsedb/storage/sqlite.py`.
 
 ### Model plug-in point
 
@@ -64,7 +64,7 @@ Dense search uses SQLite tables and Numba; IVF snapshot clustering lazily uses `
 
 ### CLI
 
-`cli.py` mirrors the library API as `index` / `search` / `batch-search` / `auto`. Every option is settable via flag or `SCRYDB_*` env var (flag wins), because the Docker image is configured with `docker run -e`. `auto` is the image's default `CMD`: it indexes whatever JSONL files exist under `/data`, then batch-searches stored queries or answers `SCRYDB_QUERY`. New options should follow the flag-plus-env-var pattern and be reflected in the Docker section of `README.md` and `cli.py`'s module docstring.
+`cli.py` mirrors the library API as `index` / `search` / `batch-search` / `auto`. Every option is settable via flag or `DOWSEDB_*` env var (flag wins), because the Docker image is configured with `docker run -e`. `auto` is the image's default `CMD`: it indexes whatever JSONL files exist under `/data`, then batch-searches stored queries or answers `DOWSEDB_QUERY`. New options should follow the flag-plus-env-var pattern and be reflected in the Docker section of `README.md` and `cli.py`'s module docstring.
 
 ## Conventions
 

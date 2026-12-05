@@ -3,7 +3,7 @@ import sqlite3
 import numpy as np
 import pytest
 
-from scrydb import Index
+from dowsedb import Index
 
 
 DIM = 16
@@ -272,7 +272,7 @@ def test_write_trec_and_to_dataframe(index, tmp_path):
 
 
 def test_snapshot_keeps_the_published_search_results(index, tmp_path):
-    from scrydb import Snapshot
+    from dowsedb import Snapshot
 
     query = [1.0, 0.0001] + [0.0] * (DIM - 2)
     index.index_documents([
@@ -364,7 +364,7 @@ def test_rerank_trec_scores_and_query_edge_cases(tmp_path):
 
 
 def test_large_snapshot_exact_and_nprobe_search(tmp_path):
-    from scrydb import Snapshot
+    from dowsedb import Snapshot
 
     rng = np.random.default_rng(0)
     n_docs = 4200

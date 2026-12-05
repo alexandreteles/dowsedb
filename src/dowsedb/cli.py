@@ -1,23 +1,23 @@
 """
-scrydb command-line interface.
+dowsedb command-line interface.
 
 Thin argparse wrapper around the ``Index``/``Run`` API (see
-:mod:`scrydb.core`) so scrydb can be indexed, searched, and batch-searched
+:mod:`dowsedb.core`) so dowsedb can be indexed, searched, and batch-searched
 without writing Python. This is what the Docker image (see ``../../Dockerfile``
 at the repo root) runs by default -- it lets a mounted SQLite index be built
 and queried from a container alone, no local install required.
 
-Every option can be set via flag or the matching ``SCRYDB_*`` environment
+Every option can be set via flag or the matching ``DOWSEDB_*`` environment
 variable (flags win); the Docker image relies on the latter since ``docker
 run -e`` is the natural way to configure a container.
 
 Subcommands
 -----------
-    scrydb index          -- index documents and/or queries into a database
-    scrydb optimize        -- merge full-text index segments after bulk edits
-    scrydb search          -- run one ad-hoc query, print JSON results
-    scrydb batch-search    -- run every stored query, write a TREC run file
-    scrydb auto             -- environment-driven pipeline: index whatever
+    dowsedb index          -- index documents and/or queries into a database
+    dowsedb optimize        -- merge full-text index segments after bulk edits
+    dowsedb search          -- run one ad-hoc query, print JSON results
+    dowsedb batch-search    -- run every stored query, write a TREC run file
+    dowsedb auto             -- environment-driven pipeline: index whatever
                                 input files are present, then batch-search
                                 or run a single ad-hoc query -- the Docker
                                 image's default command
@@ -82,11 +82,11 @@ def _open_index(args: argparse.Namespace, *, attach_model: bool = True) -> Index
     connect_kwargs: dict[str, str] = {}
     if args.sync_url:
         if args.backend != "libsql":
-            raise SystemExit("scrydb: --sync-url requires --backend libsql")
+            raise SystemExit("dowsedb: --sync-url requires --backend libsql")
         connect_kwargs["sync_url"] = args.sync_url
     if args.auth_token is not None:
         if args.backend != "libsql":
-            raise SystemExit("scrydb: --auth-token requires --backend libsql")
+            raise SystemExit("dowsedb: --auth-token requires --backend libsql")
         connect_kwargs["auth_token"] = args.auth_token
     index = Index.open(
         args.db,
@@ -119,7 +119,7 @@ def _index_files(index, args, documents, queries):
         store_full_embeddings=args.store_full,
     )
     if documents:
-        print(f"scrydb: indexing documents from {documents} -> {args.db}", file=sys.stderr)
+        print(f"dowsedb: indexing documents from {documents} -> {args.db}", file=sys.stderr)
         index.index_documents(
             documents,
             id_field=args.doc_id_field or args.id_field,
@@ -127,13 +127,13 @@ def _index_files(index, args, documents, queries):
             **options,
         )
     if queries:
-        print(f"scrydb: indexing queries from {queries} -> {args.db}", file=sys.stderr)
+        print(f"dowsedb: indexing queries from {queries} -> {args.db}", file=sys.stderr)
         index.index_queries(queries, id_field=args.query_id_field or args.id_field, **options)
 
 
 def cmd_index(args: argparse.Namespace) -> int:
     if not args.documents and not args.queries:
-        print("scrydb index: nothing to do -- pass --documents and/or --queries", file=sys.stderr)
+        print("dowsedb index: nothing to do -- pass --documents and/or --queries", file=sys.stderr)
         return 1
     with _open_index(args) as index:
         _index_files(index, args, args.documents, args.queries)
@@ -169,10 +169,10 @@ def cmd_batch_search(args: argparse.Namespace) -> int:
 
 def _run_batch_search(index: Index, args: argparse.Namespace):
     if len(index.queries) == 0:
-        print(f"scrydb: index {args.db!r} has no stored queries -- nothing to batch-search", file=sys.stderr)
+        print(f"dowsedb: index {args.db!r} has no stored queries -- nothing to batch-search", file=sys.stderr)
         return None
     print(
-        f"scrydb: batch-searching {len(index.queries)} stored queries "
+        f"dowsedb: batch-searching {len(index.queries)} stored queries "
         f"(mode={args.mode!r}, precision={args.precision!r}, rerank={args.rerank!r})",
         file=sys.stderr,
     )
@@ -181,7 +181,7 @@ def _run_batch_search(index: Index, args: argparse.Namespace):
     out.parent.mkdir(parents=True, exist_ok=True)
     run.write_trec(out, tag=args.tag)
     n_hits = sum(len(hits) for hits in run.values())
-    print(f"scrydb: wrote {n_hits} results over {len(run)} queries to {out}", file=sys.stderr)
+    print(f"dowsedb: wrote {n_hits} results over {len(run)} queries to {out}", file=sys.stderr)
     return run
 
 
@@ -206,11 +206,11 @@ def cmd_auto(args: argparse.Namespace) -> int:
             return 0 if _run_batch_search(index, args) is not None else 1
 
         print(
-            f"scrydb: nothing to do -- {index!r}\n"
+            f"dowsedb: nothing to do -- {index!r}\n"
             "  Mount documents/queries JSONL at the paths given by --documents/--queries\n"
-            "  (env: SCRYDB_DOCUMENTS/SCRYDB_QUERIES) to index them, set --query/SCRYDB_QUERY\n"
-            "  for a one-off search, or store queries first (`scrydb index --queries ...`)\n"
-            "  to enable a batch run. See `docker run --rm scrydb --help`.",
+            "  (env: DOWSEDB_DOCUMENTS/DOWSEDB_QUERIES) to index them, set --query/DOWSEDB_QUERY\n"
+            "  for a one-off search, or store queries first (`dowsedb index --queries ...`)\n"
+            "  to enable a batch run. See `docker run --rm dowsedb --help`.",
             file=sys.stderr,
         )
         return 0
@@ -222,153 +222,153 @@ def cmd_auto(args: argparse.Namespace) -> int:
 
 def _add_db_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--db", default=_env("SCRYDB_DB", "index.db"),
-        help="Path to the SQLite index file (env: SCRYDB_DB; default: %(default)s)",
+        "--db", default=_env("DOWSEDB_DB", "index.db"),
+        help="Path to the SQLite index file (env: DOWSEDB_DB; default: %(default)s)",
     )
     parser.add_argument(
-        "--backend", choices=["sqlite", "libsql"], default=_env("SCRYDB_BACKEND", "sqlite"),
-        help="Database backend (env: SCRYDB_BACKEND; default: %(default)s)",
+        "--backend", choices=["sqlite", "libsql"], default=_env("DOWSEDB_BACKEND", "sqlite"),
+        help="Database backend (env: DOWSEDB_BACKEND; default: %(default)s)",
     )
     parser.add_argument(
-        "--sync-url", default=_env("SCRYDB_SYNC_URL"),
+        "--sync-url", default=_env("DOWSEDB_SYNC_URL"),
         help="Remote Turso/libSQL URL for embedded replica sync; requires --backend libsql "
-             "(env: SCRYDB_SYNC_URL)",
+             "(env: DOWSEDB_SYNC_URL)",
     )
     parser.add_argument(
-        "--auth-token", default=_env("SCRYDB_AUTH_TOKEN"),
-        help="Auth token for --sync-url; requires --backend libsql (env: SCRYDB_AUTH_TOKEN)",
+        "--auth-token", default=_env("DOWSEDB_AUTH_TOKEN"),
+        help="Auth token for --sync-url; requires --backend libsql (env: DOWSEDB_AUTH_TOKEN)",
     )
     parser.add_argument(
-        "--wal", action=argparse.BooleanOptionalAction, default=_env_bool("SCRYDB_WAL", False),
-        help="Enable SQLite WAL journal mode + synchronous=NORMAL (env: SCRYDB_WAL)",
+        "--wal", action=argparse.BooleanOptionalAction, default=_env_bool("DOWSEDB_WAL", False),
+        help="Enable SQLite WAL journal mode + synchronous=NORMAL (env: DOWSEDB_WAL)",
     )
     parser.add_argument(
-        "--warm-writer", action=argparse.BooleanOptionalAction, default=_env_bool("SCRYDB_WARM_WRITER", False),
-        help="Keep a reusable Tantivy writer open across commits (env: SCRYDB_WARM_WRITER)",
+        "--warm-writer", action=argparse.BooleanOptionalAction, default=_env_bool("DOWSEDB_WARM_WRITER", False),
+        help="Keep a reusable Tantivy writer open across commits (env: DOWSEDB_WARM_WRITER)",
     )
-    lexical_threads_env = _env("SCRYDB_LEXICAL_THREADS")
+    lexical_threads_env = _env("DOWSEDB_LEXICAL_THREADS")
     parser.add_argument(
         "--lexical-threads",
         type=int,
         default=int(lexical_threads_env) if lexical_threads_env is not None else None,
-        help="Override Tantivy indexing thread count (env: SCRYDB_LEXICAL_THREADS)",
+        help="Override Tantivy indexing thread count (env: DOWSEDB_LEXICAL_THREADS)",
     )
     parser.add_argument(
-        "--language", default=_env("SCRYDB_LANGUAGE"),
+        "--language", default=_env("DOWSEDB_LANGUAGE"),
         help="Lexical analyzer language: 'multilingual' (default) or a Snowball stemmer name/ISO code "
-             "(env: SCRYDB_LANGUAGE)",
+             "(env: DOWSEDB_LANGUAGE)",
     )
     parser.add_argument(
-        "--languages", default=_env("SCRYDB_LANGUAGES"),
+        "--languages", default=_env("DOWSEDB_LANGUAGES"),
         help="Comma-separated per-document stemming languages (e.g. 'en,de,fr,pt' or 'all') "
-             "(env: SCRYDB_LANGUAGES)",
+             "(env: DOWSEDB_LANGUAGES)",
     )
 
 
 def _add_model_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--model", default=_env("SCRYDB_MODEL"),
+        "--model", default=_env("DOWSEDB_MODEL"),
         help="sentence-transformers model name for on-the-fly embedding "
-             "(env: SCRYDB_MODEL). Omit to rely on precomputed embedding fields, "
+             "(env: DOWSEDB_MODEL). Omit to rely on precomputed embedding fields, "
              "or for lexical-only search.",
     )
 
 
 def _add_field_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--id-field", default=_env("SCRYDB_ID_FIELD", "id"),
+        "--id-field", default=_env("DOWSEDB_ID_FIELD", "id"),
         help="Id field used for both documents and queries, unless overridden by "
-             "--doc-id-field/--query-id-field (env: SCRYDB_ID_FIELD)",
+             "--doc-id-field/--query-id-field (env: DOWSEDB_ID_FIELD)",
     )
     parser.add_argument(
-        "--doc-id-field", default=_env("SCRYDB_DOC_ID_FIELD"),
-        help="Id field for documents only, e.g. 'docid'; overrides --id-field (env: SCRYDB_DOC_ID_FIELD)",
+        "--doc-id-field", default=_env("DOWSEDB_DOC_ID_FIELD"),
+        help="Id field for documents only, e.g. 'docid'; overrides --id-field (env: DOWSEDB_DOC_ID_FIELD)",
     )
     parser.add_argument(
-        "--query-id-field", default=_env("SCRYDB_QUERY_ID_FIELD"),
-        help="Id field for queries only, e.g. 'qid'; overrides --id-field (env: SCRYDB_QUERY_ID_FIELD)",
+        "--query-id-field", default=_env("DOWSEDB_QUERY_ID_FIELD"),
+        help="Id field for queries only, e.g. 'qid'; overrides --id-field (env: DOWSEDB_QUERY_ID_FIELD)",
     )
-    parser.add_argument("--text-field", default=_env("SCRYDB_TEXT_FIELD", "text"), help="env: SCRYDB_TEXT_FIELD")
+    parser.add_argument("--text-field", default=_env("DOWSEDB_TEXT_FIELD", "text"), help="env: DOWSEDB_TEXT_FIELD")
     parser.add_argument(
-        "--lang-field", default=_env("SCRYDB_LANG_FIELD", "lang"),
-        help="Document language field used with --languages (env: SCRYDB_LANG_FIELD)",
+        "--lang-field", default=_env("DOWSEDB_LANG_FIELD", "lang"),
+        help="Document language field used with --languages (env: DOWSEDB_LANG_FIELD)",
     )
     parser.add_argument(
-        "--embedding-field", default=_env("SCRYDB_EMBEDDING_FIELD", "emb"), help="env: SCRYDB_EMBEDDING_FIELD"
+        "--embedding-field", default=_env("DOWSEDB_EMBEDDING_FIELD", "emb"), help="env: DOWSEDB_EMBEDDING_FIELD"
     )
     parser.add_argument(
         "--store-int16", action=argparse.BooleanOptionalAction,
-        default=_env_bool("SCRYDB_STORE_INT16", True),
+        default=_env_bool("DOWSEDB_STORE_INT16", True),
         help="Store int16 vectors (default enabled). Use --no-store-int16 to omit them "
-             "(env: SCRYDB_STORE_INT16).",
+             "(env: DOWSEDB_STORE_INT16).",
     )
     parser.add_argument(
         "--store-full", action=argparse.BooleanOptionalAction,
-        default=_env_bool("SCRYDB_STORE_FULL", False),
-        help="Also store full float32 vectors (default disabled; env: SCRYDB_STORE_FULL).",
+        default=_env_bool("DOWSEDB_STORE_FULL", False),
+        help="Also store full float32 vectors (default disabled; env: DOWSEDB_STORE_FULL).",
     )
     parser.add_argument(
-        "--store-int8", action="store_true", default=_env_bool("SCRYDB_STORE_INT8", False),
-        help="Also store int8-quantized embeddings (env: SCRYDB_STORE_INT8).",
+        "--store-int8", action="store_true", default=_env_bool("DOWSEDB_STORE_INT8", False),
+        help="Also store int8-quantized embeddings (env: DOWSEDB_STORE_INT8).",
     )
     parser.add_argument(
-        "--store-int4", action="store_true", default=_env_bool("SCRYDB_STORE_INT4", False),
-        help="Also store int4-quantized embeddings (env: SCRYDB_STORE_INT4).",
+        "--store-int4", action="store_true", default=_env_bool("DOWSEDB_STORE_INT4", False),
+        help="Also store int4-quantized embeddings (env: DOWSEDB_STORE_INT4).",
     )
 
 
 def _add_scores_only(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--scores-only", action=argparse.BooleanOptionalAction,
-                        default=_env_bool("SCRYDB_SCORES_ONLY", True),
-                        help="Skip loading document payloads for TREC export (default enabled, env: SCRYDB_SCORES_ONLY)")
+                        default=_env_bool("DOWSEDB_SCORES_ONLY", True),
+                        help="Skip loading document payloads for TREC export (default enabled, env: DOWSEDB_SCORES_ONLY)")
 
 
 def _add_search_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--rerank-depth", type=int, default=int(_env("SCRYDB_RERANK_DEPTH", "200")),
-                        help="First-stage candidates available for reranking (env: SCRYDB_RERANK_DEPTH)")
-    parser.add_argument("--candidate-limit", type=int, default=int(_env("SCRYDB_CANDIDATE_LIMIT", "50")),
-                        help="Results per branch for hybrid fusion (env: SCRYDB_CANDIDATE_LIMIT)")
-    parser.add_argument("--rrf-k", type=int, default=int(_env("SCRYDB_RRF_K", "60")),
-                        help="Reciprocal-rank fusion smoothing constant (env: SCRYDB_RRF_K)")
+    parser.add_argument("--rerank-depth", type=int, default=int(_env("DOWSEDB_RERANK_DEPTH", "200")),
+                        help="First-stage candidates available for reranking (env: DOWSEDB_RERANK_DEPTH)")
+    parser.add_argument("--candidate-limit", type=int, default=int(_env("DOWSEDB_CANDIDATE_LIMIT", "50")),
+                        help="Results per branch for hybrid fusion (env: DOWSEDB_CANDIDATE_LIMIT)")
+    parser.add_argument("--rrf-k", type=int, default=int(_env("DOWSEDB_RRF_K", "60")),
+                        help="Reciprocal-rank fusion smoothing constant (env: DOWSEDB_RRF_K)")
     parser.add_argument(
-        "--mode", choices=["lexical", "semantic", "hybrid"], default=_env("SCRYDB_MODE", "lexical"),
-        help="env: SCRYDB_MODE (default: %(default)s)",
+        "--mode", choices=["lexical", "semantic", "hybrid"], default=_env("DOWSEDB_MODE", "lexical"),
+        help="env: DOWSEDB_MODE (default: %(default)s)",
     )
     parser.add_argument(
-        "--precision", choices=["binary", "int4", "int8", "int16", "float"], default=_env("SCRYDB_PRECISION", "binary"),
+        "--precision", choices=["binary", "int4", "int8", "int16", "float"], default=_env("DOWSEDB_PRECISION", "binary"),
         help="Vector precision for mode=semantic/hybrid's semantic side "
-             "(env: SCRYDB_PRECISION, default: %(default)s)",
+             "(env: DOWSEDB_PRECISION, default: %(default)s)",
     )
     parser.add_argument(
-        "--rerank", type=_rerank_type, default=_rerank_type(_env("SCRYDB_RERANK", "none")),
-        help="none, binary, int4, int8, int16, or float (env: SCRYDB_RERANK, default: none)",
+        "--rerank", type=_rerank_type, default=_rerank_type(_env("DOWSEDB_RERANK", "none")),
+        help="none, binary, int4, int8, int16, or float (env: DOWSEDB_RERANK, default: none)",
     )
     parser.add_argument(
-        "--top-k", type=int, default=int(_env("SCRYDB_TOP_K", "10")), help="env: SCRYDB_TOP_K (default: %(default)s)"
+        "--top-k", type=int, default=int(_env("DOWSEDB_TOP_K", "10")), help="env: DOWSEDB_TOP_K (default: %(default)s)"
     )
-    nprobe_env = _env("SCRYDB_NPROBE")
+    nprobe_env = _env("DOWSEDB_NPROBE")
     parser.add_argument(
         "--nprobe", type=int, default=int(nprobe_env) if nprobe_env is not None else None,
-        help="Optional approximate int16/float search probes on snapshots; omit for exact search (env: SCRYDB_NPROBE)",
+        help="Optional approximate int16/float search probes on snapshots; omit for exact search (env: DOWSEDB_NPROBE)",
     )
     parser.add_argument(
-        "--fuzzy", type=_fuzzy_type, default=_fuzzy_type(_env("SCRYDB_FUZZY", "0")),
-        help="Fuzzy edit distance for lexical/hybrid search: false/0 (default), true/1, or 2 (env: SCRYDB_FUZZY)",
+        "--fuzzy", type=_fuzzy_type, default=_fuzzy_type(_env("DOWSEDB_FUZZY", "0")),
+        help="Fuzzy edit distance for lexical/hybrid search: false/0 (default), true/1, or 2 (env: DOWSEDB_FUZZY)",
     )
     parser.add_argument(
-        "--prefix", action=argparse.BooleanOptionalAction, default=_env_bool("SCRYDB_PREFIX", False),
-        help="Enable prefix matching for lexical/hybrid search (env: SCRYDB_PREFIX)",
+        "--prefix", action=argparse.BooleanOptionalAction, default=_env_bool("DOWSEDB_PREFIX", False),
+        help="Enable prefix matching for lexical/hybrid search (env: DOWSEDB_PREFIX)",
     )
     parser.add_argument(
-        "--query-language", default=_env("SCRYDB_QUERY_LANGUAGE"),
+        "--query-language", default=_env("DOWSEDB_QUERY_LANGUAGE"),
         help="Optional query language hint when per-document --languages stemming is enabled "
-             "(env: SCRYDB_QUERY_LANGUAGE)",
+             "(env: DOWSEDB_QUERY_LANGUAGE)",
     )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="scrydb", description="Lexical, semantic, and hybrid search over a SQLite index."
+        prog="dowsedb", description="Lexical, semantic, and hybrid search over a SQLite index."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -376,8 +376,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_db_arg(p_index)
     _add_model_arg(p_index)
     _add_field_args(p_index)
-    p_index.add_argument("--documents", default=_env("SCRYDB_DOCUMENTS"), help="JSONL path (env: SCRYDB_DOCUMENTS)")
-    p_index.add_argument("--queries", default=_env("SCRYDB_QUERIES"), help="JSONL path (env: SCRYDB_QUERIES)")
+    p_index.add_argument("--documents", default=_env("DOWSEDB_DOCUMENTS"), help="JSONL path (env: DOWSEDB_DOCUMENTS)")
+    p_index.add_argument("--queries", default=_env("DOWSEDB_QUERIES"), help="JSONL path (env: DOWSEDB_QUERIES)")
     p_index.set_defaults(func=cmd_index)
 
     p_optimize = sub.add_parser("optimize", help="Merge full-text index segments after bulk edits")
@@ -396,8 +396,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_model_arg(p_batch)
     _add_scores_only(p_batch)
     _add_search_args(p_batch)
-    p_batch.add_argument("--output", default=_env("SCRYDB_OUTPUT", "run.trec"), help="env: SCRYDB_OUTPUT")
-    p_batch.add_argument("--tag", default=_env("SCRYDB_TAG", "scrydb"), help="env: SCRYDB_TAG")
+    p_batch.add_argument("--output", default=_env("DOWSEDB_OUTPUT", "run.trec"), help="env: DOWSEDB_OUTPUT")
+    p_batch.add_argument("--tag", default=_env("DOWSEDB_TAG", "dowsedb"), help="env: DOWSEDB_TAG")
     p_batch.set_defaults(func=cmd_batch_search)
 
     p_auto = sub.add_parser(
@@ -411,12 +411,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_scores_only(p_auto)
     _add_search_args(p_auto)
     p_auto.add_argument(
-        "--documents", default=_env("SCRYDB_DOCUMENTS", "documents.jsonl"), help="env: SCRYDB_DOCUMENTS"
+        "--documents", default=_env("DOWSEDB_DOCUMENTS", "documents.jsonl"), help="env: DOWSEDB_DOCUMENTS"
     )
-    p_auto.add_argument("--queries", default=_env("SCRYDB_QUERIES", "queries.jsonl"), help="env: SCRYDB_QUERIES")
-    p_auto.add_argument("--query", default=_env("SCRYDB_QUERY"), help="One-off ad-hoc query text (env: SCRYDB_QUERY)")
-    p_auto.add_argument("--output", default=_env("SCRYDB_OUTPUT", "run.trec"), help="env: SCRYDB_OUTPUT")
-    p_auto.add_argument("--tag", default=_env("SCRYDB_TAG", "scrydb"), help="env: SCRYDB_TAG")
+    p_auto.add_argument("--queries", default=_env("DOWSEDB_QUERIES", "queries.jsonl"), help="env: DOWSEDB_QUERIES")
+    p_auto.add_argument("--query", default=_env("DOWSEDB_QUERY"), help="One-off ad-hoc query text (env: DOWSEDB_QUERY)")
+    p_auto.add_argument("--output", default=_env("DOWSEDB_OUTPUT", "run.trec"), help="env: DOWSEDB_OUTPUT")
+    p_auto.add_argument("--tag", default=_env("DOWSEDB_TAG", "dowsedb"), help="env: DOWSEDB_TAG")
     p_auto.set_defaults(func=cmd_auto)
 
     return parser
