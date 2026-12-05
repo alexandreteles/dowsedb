@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 from numba import njit, prange
 
-from ._parallel import parallel_enabled
+from .parallel import parallel_enabled
 
 _PAR_HAMMING_ROWS = 32_768
 

@@ -1,8 +1,9 @@
 """scrydb — lexical, semantic, and hybrid search built on SQLite."""
 
-from ._migration import MigrationRequiredError
-from .core import Index, Run, SearchResult, SentenceEmbedding
+from .core import Index
+from .models import Run, SearchResult, SentenceEmbedding
 from .snapshot import Snapshot
+from .storage.migration import MigrationRequiredError
 
 __all__ = ["Index", "Run", "SearchResult", "SentenceEmbedding", "Snapshot", "MigrationRequiredError"]
 

@@ -5,18 +5,23 @@ import sqlite3
 
 import numpy as np
 
-from ._matrix import MATRIX_CLASSES
+from ..vector.matrix import MATRIX_CLASSES
 
 
 def metadata(conn) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS scry_vectors(name TEXT PRIMARY KEY, dim INTEGER NOT NULL)")
 
 
+def vector_dimension(conn, table: str) -> "int | None":
+    row = conn.execute("SELECT dim FROM scry_vectors WHERE name=?", (table,)).fetchone()
+    return row[0] if row else None
+
+
 def encode(vector: np.ndarray, precision: str) -> bytes:
     if precision == "binary":
         return np.packbits(vector > 0, bitorder="little").tobytes()
     if precision == "int8":
-        from ._numba import quantize_int8
+        from ..vector.kernels import quantize_int8
 
         return quantize_int8(vector).tobytes()
     return vector.tobytes()
@@ -45,6 +50,14 @@ def create(conn, table: str, precision: str, dim: int) -> None:
         f"CHECK(typeof(embedding)='blob' AND length(embedding)={size}))"
     )
     conn.execute("INSERT INTO scry_vectors VALUES(?,?)", (table, dim))
+
+
+def ensure_vector_table(conn, table: str, precision: str, dim: int) -> None:
+    stored_dim = vector_dimension(conn, table)
+    if stored_dim is None:
+        create(conn, table, precision, dim)
+    elif dim != stored_dim:
+        raise sqlite3.OperationalError(f"Dimension mismatch: expected {stored_dim}, received {dim}")
 
 
 class LiveCache:

@@ -6,8 +6,8 @@ import math
 import numpy as np
 from numba import njit, prange
 
-from ._packed import PACKED_ROWS
-from ._parallel import parallel_enabled
+from .packed import PACKED_ROWS
+from .parallel import parallel_enabled
 
 IVF_MIN_DOCS = 4096
 _PAR_PACK_OPS = 2_000_000

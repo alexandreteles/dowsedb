@@ -6,8 +6,8 @@ import math
 import numpy as np
 from numba import njit, prange
 
-from ._numba import cosine_similarities, exact_topk_into, push_top_float32
-from ._packed import PACKED_ROWS, collect_hit_candidates, score_packed_block, score_selected_blocks_serial
+from .kernels import cosine_similarities, exact_topk_into, push_top_float32
+from .packed import PACKED_ROWS, collect_hit_candidates, score_packed_block, score_selected_blocks_serial
 
 
 @njit(cache=True)
