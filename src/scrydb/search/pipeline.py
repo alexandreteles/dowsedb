@@ -41,6 +41,9 @@ def search_one(
     raw: bool = False,
     query_embedding=None,
     nprobe: "int | None" = None,
+    fuzzy: "bool | int" = False,
+    prefix: bool = False,
+    language: "str | None" = None,
 ) -> "list[SearchResult]":
     """Execute a single interactive search query against *index*."""
     rerank_with = normalize_rerank(rerank)
@@ -49,24 +52,24 @@ def search_one(
 
     if mode == "lexical":
         base_limit = rerank_depth if rerank_with else top_k
-        ranked = lexical_rank(index.conn, index._lexical, index._decode_payload, query, limit=base_limit, raw=raw)
+        ranked = lexical_rank(
+            index.conn, index._lexical, index._decode_payload, query,
+            limit=base_limit, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language,
+        )
         if rerank_with:
             ranked = _rerank_vector_candidates(
                 index, ranked, rerank_with, limit=top_k, query_text=query, vectors=vectors
             )
     elif mode == "semantic":
         ranked = _semantic_rank(
-            index,
-            query_text=query,
-            vectors=vectors,
-            limit=top_k,
-            precision=normalize_precision(precision),
-            rerank=rerank_with,
-            rerank_depth=rerank_depth,
-            nprobe=nprobe,
+            index, query_text=query, vectors=vectors, limit=top_k,
+            precision=normalize_precision(precision), rerank=rerank_with, rerank_depth=rerank_depth, nprobe=nprobe,
         )
     elif mode == "hybrid":
-        lexical = lexical_rank(index.conn, index._lexical, index._decode_payload, query, limit=candidate_limit)
+        lexical = lexical_rank(
+            index.conn, index._lexical, index._decode_payload, query,
+            limit=candidate_limit, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language,
+        )
         semantic = _semantic_rank(
             index,
             query_text=query,
@@ -98,6 +101,9 @@ def batch_search(
     raw: bool = False,
     include_documents: bool = True,
     nprobe: "int | None" = None,
+    fuzzy: "bool | int" = False,
+    prefix: bool = False,
+    language: "str | None" = None,
 ) -> Run:
     """Execute stored queries in batch against *index* and return a :class:`Run`."""
     rerank_with = normalize_rerank(rerank)
@@ -143,6 +149,9 @@ def batch_search(
             rrf_k=rrf_k,
             raw=raw,
             dense_options=dense_options,
+            fuzzy=fuzzy,
+            prefix=prefix,
+            language=language,
         )
         run[query_id] = materialize_results(
             index.conn, index._decode_payload, ranked, top_k, include_documents=include_documents
@@ -164,19 +173,28 @@ def _batch_rank_one(
     rrf_k: int,
     raw: bool,
     dense_options: dict,
+    fuzzy: "bool | int" = False,
+    prefix: bool = False,
+    language: "str | None" = None,
 ):
     if query_text is None:
         stage = " (lexical stage)" if mode == "hybrid" else ""
         raise ValueError(f"Query {query_id!r} has no stored query text for mode={mode!r}{stage}.")
     if mode == "lexical":
         base_limit = rerank_depth if rerank_with else top_k
-        ranked = lexical_rank(index.conn, index._lexical, index._decode_payload, query_text, limit=base_limit, raw=raw)
+        ranked = lexical_rank(
+            index.conn, index._lexical, index._decode_payload, query_text,
+            limit=base_limit, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language,
+        )
         if rerank_with:
             ranked = _rerank_vector_candidates(
                 index, ranked, rerank_with, limit=top_k, query_text=query_text, query_id=query_id
             )
         return ranked
-    lexical = lexical_rank(index.conn, index._lexical, index._decode_payload, query_text, limit=candidate_limit)
+    lexical = lexical_rank(
+        index.conn, index._lexical, index._decode_payload, query_text,
+        limit=candidate_limit, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language,
+    )
     semantic = _semantic_rank(index, vectors=query_vectors, limit=candidate_limit, **dense_options)
     return reciprocal_rank_fusion(lexical, semantic, rrf_k)
 

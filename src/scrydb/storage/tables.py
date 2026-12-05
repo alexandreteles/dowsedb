@@ -131,8 +131,15 @@ def rows_from(source: "str | Path | Iterable[dict]", decode) -> Iterator[dict]:
     )
 
 
-def index_records(rows, id_field: str, text_field: str, embedding_field: str, is_query: bool):
-    """Extract normalized ``(item_id, (payload_json, text, vector))`` tuples from input rows."""
+def index_records(
+    rows,
+    id_field: str,
+    text_field: str,
+    embedding_field: str,
+    is_query: bool,
+    lang_field: "str | None" = None,
+):
+    """Extract normalized ``(item_id, (payload_json, text, vector, doc_lang))`` tuples from input rows."""
     for row in rows:
         if id_field not in row:
             raise KeyError(f"Missing id field: {id_field!r}")
@@ -141,6 +148,11 @@ def index_records(rows, id_field: str, text_field: str, embedding_field: str, is
         text = row.get(text_field)
         if text is not None or not is_query:
             text = str(text)
+        doc_lang = None
+        if not is_query and lang_field:
+            raw_lang = row.get(lang_field)
+            if raw_lang is not None:
+                doc_lang = str(raw_lang)
         payload = dict(row)
         vector = payload.pop(embedding_field, None)
-        yield str(row[id_field]), (json.dumps(payload, ensure_ascii=False), text, vector)
+        yield str(row[id_field]), (json.dumps(payload, ensure_ascii=False), text, vector, doc_lang)

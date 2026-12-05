@@ -5,7 +5,7 @@
 
 ``scrydb``'s purpose is making lexical, dense, and hybrid search fast with low hardware requirements. Documents, queries, and vector embeddings are stored in [SQLite](https://sqlite.org/) (or opt-in `libsql`), paired with a local [Tantivy](https://github.com/quickwit-oss/tantivy) full-text index sidecar.
 
-- Lexical search uses [Tantivy](https://github.com/quickwit-oss/tantivy) BM25 with English stemming, snippets, and highlighting (no SQLite FTS5 shadow tables).
+- Lexical search uses [Tantivy](https://github.com/quickwit-oss/tantivy) BM25 with a multilingual analyzer by default (Unicode, diacritic/ligature folding, CJK/Indic scripts), opt-in Snowball stemming (single-language or per-document), custom tokenizer hooks, fuzzy/prefix search, snippets, and highlighting (no SQLite FTS5 shadow tables).
 - Semantic search can use binary Hamming distance or int4, int8, int16 (default high-precision storage), or float32 cosine similarity. Use `rerank=True` (shorthand for `"int16"`) to score first-stage candidates with higher precision.
 - Hybrid search relies on [Reciprocal Rank Fusion](https://dl.acm.org/doi/10.1145/1571941.1572114) to fuse lexical and semantic search results.
 
@@ -66,7 +66,7 @@ text, run `scrydb optimize --db idx.db`.
 
 For high-throughput live writes:
 - Tantivy commits and reader reloads are deferred automatically until the next
-  lexical/hybrid search, `index.flush()`, `index.close()`, or 1,000 buffered docs.
+  lexical/hybrid search, `index.flush()`, `index.close()`, or 4,096 buffered docs.
 - Group multiple write calls into one atomic SQLite transaction + one Tantivy
   commit with `with index.batch():`, or keep a reusable writer open across
   interleaved write/search loops with `with index.warm_writer():` (or
@@ -97,6 +97,33 @@ idx.search("some query", mode="hybrid", rerank=True)                            
 If you already have a query vector, pass it to
 `idx.search("lung development", mode="hybrid", query_embedding=vector)`.
 Use the query encoder that matches the document vectors.
+
+### Multilingual search, fuzzy matching, and custom tokenizers
+
+By default, `Index.open()` uses a language-agnostic multilingual analyzer with
+Unicode NFC normalization, Latin diacritic/ligature folding (`Schrodinger` →
+`Schrödinger`, `ﬁlter` → `filter`), Greek/Cyrillic/Arabic/Hebrew accent folding,
+and CJK/Southeast Asian/Indic script support.
+
+- **Single-language stemming**: pass `language="english"` (or any of Tantivy's 18
+  Snowball languages / ISO 639-1 codes such as `"de"`, `"fr"`, `"pt-BR"`).
+- **Per-document multilingual stemming** (ideal for mixed-language libraries):
+  pass `languages=("en", "de", "fr", "pt")` (or `languages="all"`) on
+  `Index.open()` and `lang_field="language"` on `index_documents()`. Settings are
+  persisted in SQLite and reloaded automatically on reopen and in `Snapshot.open()`.
+- **Custom tokenizers**: pass a `tantivy.TextAnalyzer` or any Python callable
+  `fn(text) -> tokens` via `tokenizer=...`.
+- **Fuzzy & prefix search**: pass `fuzzy=True` (or `1` / `2` edit distance) and/or
+  `prefix=True` to `search()` or `batch_search()` (works in both `"lexical"` and
+  `"hybrid"` modes, and via CLI `--fuzzy` / `--prefix`).
+
+```python
+with Index.open("papers.db", languages=("en", "de", "pt")) as index:
+    index.index_documents(papers, lang_field="language")
+    index.search("Forschung")                        # matches "Forschungen" (de)
+    index.search("Schroedinger", fuzzy=True)         # typo-tolerant author search
+    index.search("quant", prefix=True)               # prefix / as-you-type search
+```
 
 ### Read-only snapshots
 

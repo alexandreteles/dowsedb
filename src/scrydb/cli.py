@@ -46,6 +46,17 @@ def _env_bool(name: str, default: bool) -> bool:
     return value.strip().lower() not in ("0", "false", "no", "off")
 
 
+def _fuzzy_type(value: str) -> int:
+    normalized = value.strip().lower()
+    if normalized in ("false", "no", "off", "0", ""):
+        return 0
+    if normalized in ("true", "yes", "on", "1"):
+        return 1
+    if normalized == "2":
+        return 2
+    raise argparse.ArgumentTypeError(f"invalid fuzzy {value!r}; expected false, true, 0, 1, or 2")
+
+
 def _rerank_type(value: str):
     normalized = value.lower()
     if normalized in ("none", "false", ""):
@@ -83,6 +94,8 @@ def _open_index(args: argparse.Namespace, *, attach_model: bool = True) -> Index
         wal=args.wal,
         warm_writer=args.warm_writer,
         lexical_threads=args.lexical_threads,
+        language=args.language,
+        languages=args.languages,
         **connect_kwargs,
     )
     if args.sync_url:
@@ -107,7 +120,12 @@ def _index_files(index, args, documents, queries):
     )
     if documents:
         print(f"scrydb: indexing documents from {documents} -> {args.db}", file=sys.stderr)
-        index.index_documents(documents, id_field=args.doc_id_field or args.id_field, **options)
+        index.index_documents(
+            documents,
+            id_field=args.doc_id_field or args.id_field,
+            lang_field=args.lang_field,
+            **options,
+        )
     if queries:
         print(f"scrydb: indexing queries from {queries} -> {args.db}", file=sys.stderr)
         index.index_queries(queries, id_field=args.query_id_field or args.id_field, **options)
@@ -132,7 +150,7 @@ def _search_options(args: argparse.Namespace) -> dict:
     return dict(
         mode=args.mode, top_k=args.top_k, rerank=args.rerank, precision=args.precision,
         rerank_depth=args.rerank_depth, candidate_limit=args.candidate_limit, rrf_k=args.rrf_k,
-        nprobe=args.nprobe,
+        nprobe=args.nprobe, fuzzy=args.fuzzy, prefix=args.prefix, language=args.query_language,
     )
 
 
@@ -235,6 +253,16 @@ def _add_db_arg(parser: argparse.ArgumentParser) -> None:
         default=int(lexical_threads_env) if lexical_threads_env is not None else None,
         help="Override Tantivy indexing thread count (env: SCRYDB_LEXICAL_THREADS)",
     )
+    parser.add_argument(
+        "--language", default=_env("SCRYDB_LANGUAGE"),
+        help="Lexical analyzer language: 'multilingual' (default) or a Snowball stemmer name/ISO code "
+             "(env: SCRYDB_LANGUAGE)",
+    )
+    parser.add_argument(
+        "--languages", default=_env("SCRYDB_LANGUAGES"),
+        help="Comma-separated per-document stemming languages (e.g. 'en,de,fr,pt' or 'all') "
+             "(env: SCRYDB_LANGUAGES)",
+    )
 
 
 def _add_model_arg(parser: argparse.ArgumentParser) -> None:
@@ -261,6 +289,10 @@ def _add_field_args(parser: argparse.ArgumentParser) -> None:
         help="Id field for queries only, e.g. 'qid'; overrides --id-field (env: SCRYDB_QUERY_ID_FIELD)",
     )
     parser.add_argument("--text-field", default=_env("SCRYDB_TEXT_FIELD", "text"), help="env: SCRYDB_TEXT_FIELD")
+    parser.add_argument(
+        "--lang-field", default=_env("SCRYDB_LANG_FIELD", "lang"),
+        help="Document language field used with --languages (env: SCRYDB_LANG_FIELD)",
+    )
     parser.add_argument(
         "--embedding-field", default=_env("SCRYDB_EMBEDDING_FIELD", "emb"), help="env: SCRYDB_EMBEDDING_FIELD"
     )
@@ -318,6 +350,19 @@ def _add_search_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--nprobe", type=int, default=int(nprobe_env) if nprobe_env is not None else None,
         help="Optional approximate int16/float search probes on snapshots; omit for exact search (env: SCRYDB_NPROBE)",
+    )
+    parser.add_argument(
+        "--fuzzy", type=_fuzzy_type, default=_fuzzy_type(_env("SCRYDB_FUZZY", "0")),
+        help="Fuzzy edit distance for lexical/hybrid search: false/0 (default), true/1, or 2 (env: SCRYDB_FUZZY)",
+    )
+    parser.add_argument(
+        "--prefix", action=argparse.BooleanOptionalAction, default=_env_bool("SCRYDB_PREFIX", False),
+        help="Enable prefix matching for lexical/hybrid search (env: SCRYDB_PREFIX)",
+    )
+    parser.add_argument(
+        "--query-language", default=_env("SCRYDB_QUERY_LANGUAGE"),
+        help="Optional query language hint when per-document --languages stemming is enabled "
+             "(env: SCRYDB_QUERY_LANGUAGE)",
     )
 
 

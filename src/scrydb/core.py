@@ -20,6 +20,7 @@ from pathlib import Path
 from .models import Run, SearchResult, SentenceEmbedding
 from .search import lexical as lexical_search
 from .search import pipeline as search_pipeline
+from .storage import analyzers as lexical_analyzers
 from .storage import indexing
 from .storage import lexical as lexical_store
 from .storage import sqlite as sqlite_store
@@ -55,6 +56,9 @@ class Index:
         wal: bool = False,
         warm_writer: bool = False,
         lexical_threads: "int | None" = None,
+        language: "str | None" = None,
+        languages: "str | Iterable[str] | None" = None,
+        tokenizer=None,
         **connect_kwargs,
     ):
         if conn is not None:
@@ -74,8 +78,13 @@ class Index:
             if wal:
                 sqlite_store.configure_wal(self.conn)
             sqlite_store.create_tables(self.conn)
+            lexical_cfg, custom_tok = lexical_analyzers.resolve_lexical_config(
+                self.conn, language=language, languages=languages, tokenizer=tokenizer
+            )
             self._lexical = lexical_store.TantivyStore(
                 lexical_store.sidecar_path(self.db_path),
+                config=lexical_cfg,
+                custom_tokenizer=custom_tok,
                 warm_writer=warm_writer,
                 threads=lexical_threads,
             )
@@ -102,22 +111,28 @@ class Index:
         wal: bool = False,
         warm_writer: bool = False,
         lexical_threads: "int | None" = None,
+        language: "str | None" = None,
+        languages: "str | Iterable[str] | None" = None,
+        tokenizer=None,
         **connect_kwargs,
     ) -> "Index":
         """Open or create an index.
 
-        Use ``fast_json=False`` for the standard JSON decoder, ``wal=True`` for
-        SQLite WAL + ``synchronous=NORMAL``, ``warm_writer=True`` to keep a
-        reusable Tantivy writer across commits, ``lexical_threads=N`` to override
-        Tantivy indexing threads, ``backend="libsql"`` (with optional
-        ``libsql.connect`` kwargs) for Turso embedded replicas, or pass a
-        pre-opened DB-API connection via ``conn``.
+        Defaults to a universal multilingual lexical analyzer (Unicode + diacritic/
+        ligature folding + CJK/Indic handling). Pass ``language="english"`` (or any
+        supported Snowball stemmer) for single-language stemming, ``languages=("en", "de", ...)``
+        for per-document multilingual stemming, or ``tokenizer=...`` for a custom
+        ``tantivy.TextAnalyzer`` or Python callable. Also supports ``wal=True``,
+        ``warm_writer=True``, ``lexical_threads=N``, ``backend="libsql"``, and ``conn=...``.
         """
         kwargs = dict(
             backend=backend,
             wal=wal,
             warm_writer=warm_writer,
             lexical_threads=lexical_threads,
+            language=language,
+            languages=languages,
+            tokenizer=tokenizer,
             **connect_kwargs,
         )
         if conn is not None:
@@ -231,33 +246,24 @@ class Index:
         store_int8_embeddings: bool = False,
         store_int16_embeddings: bool = True,
         store_int4_embeddings: bool = False,
+        *,
+        lang_field: "str | None" = "lang",
     ) -> None:
         """Index documents for lexical (and, if applicable, dense) search.
 
-        *source* is a JSONL path or any iterable of dict-like rows. Per row,
-        dense indexing happens automatically when either the row already has
-        ``embedding_field`` (default ``"emb"``) or a model has been registered
-        via :meth:`add_model`. An upsert replaces the entire record and removes
-        omitted vector precisions. Each batch commits atomically.
+        *source* is a JSONL path or any iterable of dict-like rows. When per-document
+        ``languages`` stemming is enabled, each row's ``lang_field`` (default ``"lang"``)
+        routes it to the matching Snowball stemmer. Each batch commits atomically.
         """
         indexing.index_rows(
-            self.conn,
-            rows_from(source, self._decode_payload),
-            table="documents",
-            id_field=id_field,
-            text_field=text_field,
-            embedding_field=embedding_field,
-            batch_size=batch_size,
-            limit=limit,
-            store_full_embeddings=store_full_embeddings,
-            store_int8_embeddings=store_int8_embeddings,
-            store_int16_embeddings=store_int16_embeddings,
-            store_int4_embeddings=store_int4_embeddings,
-            model=self._model,
-            lexical_store=self._lexical,
-            decode_payload=self._decode_payload,
-            in_batch=self._batch_depth > 0,
-            batch_lexical_queue=self._batch_lexical_updates,
+            self.conn, rows_from(source, self._decode_payload), table="documents",
+            id_field=id_field, text_field=text_field, embedding_field=embedding_field,
+            batch_size=batch_size, limit=limit,
+            store_full_embeddings=store_full_embeddings, store_int8_embeddings=store_int8_embeddings,
+            store_int16_embeddings=store_int16_embeddings, store_int4_embeddings=store_int4_embeddings,
+            model=self._model, lexical_store=self._lexical, decode_payload=self._decode_payload,
+            in_batch=self._batch_depth > 0, batch_lexical_queue=self._batch_lexical_updates,
+            lang_field=lang_field,
         )
 
     def index_queries(
@@ -275,20 +281,12 @@ class Index:
     ) -> None:
         """Index test queries, mirroring :meth:`index_documents`."""
         indexing.index_rows(
-            self.conn,
-            rows_from(source, self._decode_payload),
-            table="queries",
-            id_field=id_field,
-            text_field=text_field,
-            embedding_field=embedding_field,
-            batch_size=batch_size,
-            limit=limit,
-            store_full_embeddings=store_full_embeddings,
-            store_int8_embeddings=store_int8_embeddings,
-            store_int16_embeddings=store_int16_embeddings,
-            store_int4_embeddings=store_int4_embeddings,
-            model=self._model,
-            in_batch=self._batch_depth > 0,
+            self.conn, rows_from(source, self._decode_payload), table="queries",
+            id_field=id_field, text_field=text_field, embedding_field=embedding_field,
+            batch_size=batch_size, limit=limit,
+            store_full_embeddings=store_full_embeddings, store_int8_embeddings=store_int8_embeddings,
+            store_int16_embeddings=store_int16_embeddings, store_int4_embeddings=store_int4_embeddings,
+            model=self._model, in_batch=self._batch_depth > 0,
         )
 
     @contextmanager
@@ -368,21 +366,16 @@ class Index:
         *,
         query_embedding=None,
         nprobe: "int | None" = None,
+        fuzzy: "bool | int" = False,
+        prefix: bool = False,
+        language: "str | None" = None,
     ) -> "list[SearchResult]":
         """Run one query and return a ranked list of :class:`SearchResult`."""
         return search_pipeline.search_one(
-            self,
-            query,
-            mode=mode,
-            top_k=top_k,
-            rerank=rerank,
-            precision=precision,
-            rerank_depth=rerank_depth,
-            candidate_limit=candidate_limit,
-            rrf_k=rrf_k,
-            raw=raw,
-            query_embedding=query_embedding,
-            nprobe=nprobe,
+            self, query, mode=mode, top_k=top_k, rerank=rerank, precision=precision,
+            rerank_depth=rerank_depth, candidate_limit=candidate_limit, rrf_k=rrf_k,
+            raw=raw, query_embedding=query_embedding, nprobe=nprobe,
+            fuzzy=fuzzy, prefix=prefix, language=language,
         )
 
     @sqlite_store.read_transaction
@@ -400,21 +393,16 @@ class Index:
         *,
         include_documents: bool = True,
         nprobe: "int | None" = None,
+        fuzzy: "bool | int" = False,
+        prefix: bool = False,
+        language: "str | None" = None,
     ) -> Run:
         """Run many stored queries and return a :class:`Run`."""
         return search_pipeline.batch_search(
-            self,
-            queries,
-            mode=mode,
-            top_k=top_k,
-            rerank=rerank,
-            precision=precision,
-            rerank_depth=rerank_depth,
-            candidate_limit=candidate_limit,
-            rrf_k=rrf_k,
-            raw=raw,
-            include_documents=include_documents,
-            nprobe=nprobe,
+            self, queries, mode=mode, top_k=top_k, rerank=rerank, precision=precision,
+            rerank_depth=rerank_depth, candidate_limit=candidate_limit, rrf_k=rrf_k,
+            raw=raw, include_documents=include_documents, nprobe=nprobe,
+            fuzzy=fuzzy, prefix=prefix, language=language,
         )
 
     # -- text extras: snippets / highlighting --------------------------------
@@ -427,18 +415,13 @@ class Index:
         ellipsis: str = "...",
         max_tokens: int = 30,
         limit: int = 20,
+        *,
+        language: "str | None" = None,
     ) -> "list[SearchResult]":
         """Short fragments of matching documents with match markup, via Tantivy."""
         return lexical_search.snippet(
-            self.conn,
-            self._lexical,
-            self._decode_payload,
-            query,
-            pre=pre,
-            post=post,
-            ellipsis=ellipsis,
-            max_tokens=max_tokens,
-            limit=limit,
+            self.conn, self._lexical, self._decode_payload, query,
+            pre=pre, post=post, ellipsis=ellipsis, max_tokens=max_tokens, limit=limit, language=language,
         )
 
     def highlight(
@@ -447,16 +430,13 @@ class Index:
         pre: str = "<b>",
         post: str = "</b>",
         limit: int = 20,
+        *,
+        language: "str | None" = None,
     ) -> "list[SearchResult]":
         """Full document text with match markup."""
         return lexical_search.highlight(
-            self.conn,
-            self._lexical,
-            self._decode_payload,
-            query,
-            pre=pre,
-            post=post,
-            limit=limit,
+            self.conn, self._lexical, self._decode_payload, query,
+            pre=pre, post=post, limit=limit, language=language,
         )
 
     # -- internal hooks shared with Snapshot ---------------------------------
