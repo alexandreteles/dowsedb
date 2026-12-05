@@ -1,4 +1,4 @@
-"""Spherical e-means clustering and SIMD block packing for IVF float snapshots."""
+"""Spherical e-means clustering and SIMD block packing for IVF float vector sidecars."""
 from __future__ import annotations
 
 import math
@@ -119,7 +119,7 @@ def _pack_clusters_parallel(
 
 def _train_spherical_emeans(sample_vectors: np.ndarray, cluster_count: int) -> np.ndarray:
     """Train unit-sphere IVF centroids using Faiss's NumPy spherical e-means."""
-    # Lazy import keeps Snapshot.open() and non-IVF paths free of Faiss startup overhead.
+    # Lazy import keeps Index.open() and non-IVF paths free of Faiss startup overhead.
     import faiss
     from faiss.contrib.e_means import NumpyEmeans
 

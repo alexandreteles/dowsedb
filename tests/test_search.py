@@ -86,7 +86,7 @@ def test_tantivy_no_fts5_tables_unicode_and_sidecar_rebuild(tmp_path):
         assert [r.id for r in idx.search('"programming in lisp"', mode="lexical", raw=True)] == ["u1"]
 
     # Deleting the sidecar simulates opening a freshly synced Turso replica or copied .db file.
-    shutil.rmtree(tmp_path / "uni.db.tantivy")
+    shutil.rmtree(tmp_path / "uni.db.dowse")
     with Index.open(db_path) as idx:
         hits = idx.search("program lisp", mode="lexical")
         assert [h.id for h in hits] == ["u1"]
@@ -271,45 +271,175 @@ def test_write_trec_and_to_dataframe(index, tmp_path):
     assert {"query_id", "rank", "id"}.issubset(df.columns)
 
 
-def test_snapshot_keeps_the_published_search_results(index, tmp_path):
-    from dowsedb import Snapshot
+def test_unified_sidecar_delta_overlay_readonly_cache_dir_and_optimize(tmp_path):
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
 
-    query = [1.0, 0.0001] + [0.0] * (DIM - 2)
-    index.index_documents([
-        {"id": "near", "text": "nearby", "emb": [1.0] + [0.0] * (DIM - 1)},
-        {"id": "match", "text": "exact", "emb": query},
-    ], store_int4_embeddings=True, store_int8_embeddings=True, store_full_embeddings=True)
-    options = dict(mode="hybrid", rerank="int16")
-    index.update_metadata({"d0": {"limit": float("inf")}})
-    with pytest.raises(ValueError):
-        index.update_metadata({"d0": {"tag": "x"}}, id_field="docid")
-    expected = index.batch_search("q0", **options)
-    expected_by_precision = {
-        p: index.batch_search("q0", mode="semantic", precision=p)["q0"]
-        for p in ("binary", "int4", "int8", "int16", "float")
-    }
-    snap_dir = tmp_path / "generations" / "first"
-    Snapshot.build(index, snap_dir)
-    index.update_metadata({"d0": {"reviewed": True}})
-    index.optimize_fts()
-    assert index.documents["d0"]["reviewed"] is True
+    from dowsedb.storage.vector_store import DeltaMatrix
 
-    with Snapshot.open(snap_dir) as reader:
-        hit, = reader.search("", query_embedding=query, mode="semantic", precision="int16", top_k=1)
-        assert hit.id == "match"
-        hit_f32, = reader.search("", query_embedding=query, mode="semantic", precision="float", top_k=1)
-        assert hit_f32.id == "match"
-        for precision, expected_hits in expected_by_precision.items():
-            assert reader.batch_search("q0", mode="semantic", precision=precision)["q0"] == expected_hits
-        assert reader.documents["d0"]["limit"] == float("inf")
-        assert reader.search("cats and dogs", query_embedding=_vec(0), **options) == expected["q0"]
-        assert "reviewed" not in reader.documents["d0"]
-        scores = reader.batch_search("q0", include_documents=False, **options)
-        expected.write_trec(tmp_path / "full.run")
-        scores.write_trec(tmp_path / "scores.run")
-        assert (tmp_path / "scores.run").read_bytes() == (tmp_path / "full.run").read_bytes()
-        with pytest.raises(sqlite3.OperationalError):
-            reader.update_metadata({"d0": {"reviewed": False}})
+    db_path = tmp_path / "refs.db"
+    custom_cache = tmp_path / "local_cache"
+    store_all = dict(store_int4_embeddings=True, store_int8_embeddings=True, store_full_embeddings=True)
+    base_docs = [
+        {"id": f"d{i:02d}", "text": f"paper alpha topic {i}", "emb": _vec(i)}
+        for i in range(12)
+    ]
+    queries = [{"id": "q0", "text": "paper alpha", "emb": base_docs[0]["emb"]}]
+
+    # 1. Unified cache_dir keeps both tantivy/ and vectors/ outside the DB folder.
+    with Index.open(db_path, wal=True, cache_dir=custom_cache) as idx:
+        idx.index_documents(base_docs, **store_all)
+        idx.index_queries(queries, **store_all)
+        assert not (tmp_path / "refs.db.dowse").exists()
+        assert idx.search("alpha", mode="lexical")
+        assert idx.search("", query_embedding=base_docs[0]["emb"], mode="semantic", precision="int16")[0].id == "d00"
+        assert (custom_cache / "tantivy" / "meta.json").is_file()
+        assert list((custom_cache / "vectors").glob("int16-v*"))
+        idx.optimize()
+        base_int16_dirs = list((custom_cache / "vectors").glob("int16-v*"))
+        assert len(base_int16_dirs) == 1
+
+        # Metadata-only edits do not bump vector_version or rebuild vector sidecars.
+        vec_ver_before = idx.conn.execute("SELECT value FROM dowse_meta WHERE key='vector_version'").fetchone()[0]
+        idx.update_metadata({"d00": {"reviewed": True, "limit": float("inf")}})
+        assert idx.conn.execute("SELECT value FROM dowse_meta WHERE key='vector_version'").fetchone()[0] == vec_ver_before
+        assert idx.documents["d00"]["limit"] == float("inf")
+        with pytest.raises(ValueError):
+            idx.update_metadata({"d00": {"tag": "x"}}, id_field="docid")
+
+        # 2. Live incremental upserts (new doc, overwritten top hit, exact tie, removed embedding)
+        #    use DeltaMatrix on top of the immutable memmapped base without rebuilding on disk.
+        exact_q = [1.0, 0.0001] + [0.0] * (DIM - 2)
+        idx.index_documents(
+            [
+                {"id": "d_new", "text": "brand new discovery", "emb": exact_q},
+                {"id": "a_tie", "text": "tie with base", "emb": base_docs[0]["emb"]},
+                {"id": "d00", "text": "overwritten d00", "emb": [-x for x in base_docs[0]["emb"]]},
+                {"id": "d01", "text": "d01 without embedding"},
+            ],
+            **store_all,
+        )
+        # Base generation directory on disk was NOT rewritten.
+        assert list((custom_cache / "vectors").glob("int16-v*")) == base_int16_dirs
+
+        # Build an in-memory reference index with identical final state to assert bit-for-bit parity.
+        with Index.open(":memory:") as ref:
+            ref.index_documents(base_docs, **store_all)
+            ref.flush()
+            ref.index_queries(queries, **store_all)
+            ref.update_metadata({"d00": {"reviewed": True, "limit": float("inf")}})
+            ref.index_documents(
+                [
+                    {"id": "d_new", "text": "brand new discovery", "emb": exact_q},
+                    {"id": "a_tie", "text": "tie with base", "emb": base_docs[0]["emb"]},
+                    {"id": "d00", "text": "overwritten d00", "emb": [-x for x in base_docs[0]["emb"]]},
+                    {"id": "d01", "text": "d01 without embedding"},
+                ],
+                **store_all,
+            )
+            for precision in ("binary", "int4", "int8", "int16", "float"):
+                assert idx.batch_search("q0", mode="semantic", precision=precision)["q0"] == ref.batch_search(
+                    "q0", mode="semantic", precision=precision
+                )["q0"]
+                assert idx.search("", query_embedding=exact_q, mode="semantic", precision=precision, top_k=5) == ref.search(
+                    "", query_embedding=exact_q, mode="semantic", precision=precision, top_k=5
+                )
+            assert isinstance(idx._vectors._entries["int16"].matrix, DeltaMatrix)
+            idx_hybrid = idx.batch_search("q0", mode="hybrid", rerank="int16")
+            ref_hybrid = ref.batch_search("q0", mode="hybrid", rerank="int16")
+            assert [(r.id, r.rrf_score, r.lexical_rank, r.semantic_rank, r.cosine_similarity) for r in idx_hybrid["q0"]] == [
+                (r.id, r.rrf_score, r.lexical_rank, r.semantic_rank, r.cosine_similarity) for r in ref_hybrid["q0"]
+            ]
+            assert idx.search("discovery", query_embedding=exact_q, mode="lexical", rerank="int16")[0].id == "d_new"
+            expected_after_edits = idx_hybrid
+
+        # 3. Concurrent readonly=True reader sees live WAL commits and rejects all writes.
+        idx.flush()
+        with Index.open(db_path, readonly=True, cache_dir=custom_cache) as reader:
+            assert reader.batch_search("q0", mode="hybrid", rerank="int16") == expected_after_edits
+            assert [r.id for r in reader.search("discovery")] == ["d_new"]
+            for fn in (
+                lambda: reader.index_documents([{"id": "x", "text": "x"}]),
+                lambda: reader.index_queries([{"id": "x", "text": "x"}]),
+                lambda: reader.update_metadata({"d00": {"reviewed": False}}),
+                lambda: reader.batch(),
+                lambda: reader.warm_writer(),
+                lambda: reader.flush(),
+                lambda: reader.optimize(),
+                lambda: reader.optimize_fts(),
+            ):
+                with pytest.raises(sqlite3.OperationalError):
+                    fn()
+            with pytest.raises(NotImplementedError):
+                reader.sync()
+
+            # Concurrent live upsert + optimize while a readonly reader searches on another thread.
+            def _writer_loop():
+                with Index.open(db_path, wal=True, cache_dir=custom_cache) as writer:
+                    for step in range(8):
+                        writer.index_documents(
+                            [{"id": f"live_{step}", "text": f"concurrent paper {step}", "emb": _vec(100 + step)}],
+                            **store_all,
+                        )
+                    writer.optimize()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(_writer_loop)
+                for _ in range(12):
+                    hits = reader.search("paper", query_embedding=exact_q, mode="hybrid", rerank="int16")
+                    assert hits
+                fut.result()
+
+            assert reader.search("concurrent paper 7")[0].id == "live_7"
+            assert reader.search("", query_embedding=_vec(107), mode="semantic", precision="int16", top_k=1)[0].id == "live_7"
+
+        # 4. optimize() compacts to the latest generation; once idx releases its older mmap,
+        #    obsolete generations are pruned cleanly (including on Windows).
+        idx.optimize()
+        assert len(list((custom_cache / "vectors").glob("int16-v*"))) == 1
+
+        # Auto-compaction triggers once delta edits exceed the overlay threshold.
+        before_auto = list((custom_cache / "vectors").glob("int16-v*"))
+        idx.index_documents(
+            [{"id": f"auto_{i}", "text": f"auto doc {i}", "emb": _vec(200 + i)} for i in range(520)],
+            batch_size=100,
+        )
+        assert idx.search("", query_embedding=_vec(719), mode="semantic", precision="int16", top_k=1)[0].id == "auto_519"
+        after_auto = list((custom_cache / "vectors").glob("int16-v*"))
+        assert len(after_auto) == 1 and after_auto != before_auto
+        assert not isinstance(idx._vectors._entries["int16"].matrix, DeltaMatrix)
+
+    # 5. Deleting the entire sidecar (simulating single-file DB sync) works for both readonly and writable opens.
+    shutil.rmtree(custom_cache)
+    with Index.open(db_path, readonly=True, cache_dir=custom_cache) as reader:
+        assert [r.id for r in reader.search("discovery")] == ["d_new"]
+        assert reader.search("", query_embedding=_vec(107), mode="semantic", precision="int16", top_k=1)[0].id == "live_7"
+        assert not custom_cache.exists()  # readonly never writes files to disk
+
+    with Index.open(db_path, cache_dir=custom_cache) as idx:
+        assert [r.id for r in idx.search("discovery")] == ["d_new"]
+        assert idx.search("", query_embedding=_vec(107), mode="semantic", precision="int16", top_k=1)[0].id == "live_7"
+        assert (custom_cache / "tantivy" / "meta.json").is_file()
+        assert list((custom_cache / "vectors").glob("int16-v*"))
+
+    # 6. Replacing the .db file without deleting its sidecar auto-heals via index_id mismatch.
+    for suffix in ("", "-wal", "-shm"):
+        candidate = tmp_path / f"refs.db{suffix}"
+        if candidate.exists():
+            candidate.unlink()
+    with Index.open(db_path, cache_dir=custom_cache) as fresh:
+        fresh.index_documents([{"id": "brand_new", "text": "completely fresh library", "emb": _vec(77)}])
+        assert [r.id for r in fresh.search("discovery")] == []
+        assert [r.id for r in fresh.search("completely fresh")] == ["brand_new"]
+        assert fresh.search("", query_embedding=_vec(77), mode="semantic", precision="int16", top_k=1)[0].id == "brand_new"
+
+    # Validation checks for readonly and cache_dir options.
+    with pytest.raises(ValueError, match="cache_dir"):
+        Index.open(":memory:", cache_dir=custom_cache)
+    with pytest.raises(ValueError, match="readonly"):
+        Index.open(":memory:", readonly=True)
+    with pytest.raises(ValueError, match="readonly"):
+        Index.open(db_path, readonly=True, wal=True)
 
 
 def test_rerank_trec_scores_and_query_edge_cases(tmp_path):
@@ -363,8 +493,8 @@ def test_rerank_trec_scores_and_query_edge_cases(tmp_path):
             idx.search("", query_embedding=[1.0] * 12, mode="semantic", precision="int4")
 
 
-def test_large_snapshot_exact_and_nprobe_search(tmp_path):
-    from dowsedb import Snapshot
+def test_large_index_ivf_delta_overlay_and_nprobe(tmp_path):
+    from dowsedb.storage.vector_store import DeltaMatrix
 
     rng = np.random.default_rng(0)
     n_docs = 4200
@@ -381,33 +511,38 @@ def test_large_snapshot_exact_and_nprobe_search(tmp_path):
     ]
 
     db_path = tmp_path / "large.db"
-    snap_dir = tmp_path / "large_snap"
+    with Index.open(":memory:") as ref:
+        ref.index_documents(docs, batch_size=1000)
+        ref.index_queries(queries)
+        expected = ref.batch_search(mode="semantic", precision="int16", top_k=10, include_documents=False)
+
     with Index.open(db_path) as idx:
         idx.index_documents(docs, batch_size=1000)
         idx.index_queries(queries)
-        expected = idx.batch_search(mode="semantic", precision="int16", top_k=10, include_documents=False)
-        Snapshot.build(idx, snap_dir)
 
-    with Snapshot.open(snap_dir) as reader:
-        # Default int16 exact search (single & batch) matches live Index bit-for-bit, including ties.
-        exact_batch = reader.batch_search(mode="semantic", precision="int16", top_k=10, include_documents=False)
+        # File-backed Index automatically builds memmapped IVF sidecar and matches exact scan bit-for-bit.
+        exact_batch = idx.batch_search(mode="semantic", precision="int16", top_k=10, include_documents=False)
         assert exact_batch == expected
+        ivf_dirs = list((tmp_path / "large.db.dowse" / "vectors").glob("int16-v*"))
+        assert len(ivf_dirs) == 1
+        assert (ivf_dirs[0] / "int16-centroids.npy").is_file()
+
         for q in queries:
-            exact_one = reader.search("", query_embedding=q["emb"], mode="semantic", precision="int16", top_k=10)
+            exact_one = idx.search("", query_embedding=q["emb"], mode="semantic", precision="int16", top_k=10)
             assert [(h.id, h.cosine_similarity) for h in exact_one] == [
                 (h.id, h.cosine_similarity) for h in expected[q["id"]]
             ]
         # nprobe >= cluster count matches exact search.
-        full_probe = reader.batch_search(
+        full_probe = idx.batch_search(
             mode="semantic", precision="int16", top_k=10, include_documents=False, nprobe=10_000
         )
         assert full_probe == expected
         # Approximate nprobe returns sorted hits and agrees between single and batch search.
-        approx_batch = reader.batch_search(
+        approx_batch = idx.batch_search(
             mode="semantic", precision="int16", top_k=10, include_documents=False, nprobe=4
         )
         for q in queries:
-            approx_one = reader.search(
+            approx_one = idx.search(
                 "", query_embedding=q["emb"], mode="semantic", precision="int16", top_k=10, nprobe=4
             )
             assert approx_one
@@ -416,6 +551,32 @@ def test_large_snapshot_exact_and_nprobe_search(tmp_path):
             ]
         for bad in (0, -1, True):
             with pytest.raises(ValueError):
-                reader.search("", query_embedding=queries[0]["emb"], mode="semantic", precision="int16", nprobe=bad)
+                idx.search("", query_embedding=queries[0]["emb"], mode="semantic", precision="int16", nprobe=bad)
             with pytest.raises(ValueError):
-                reader.batch_search(mode="semantic", precision="int16", nprobe=bad)
+                idx.batch_search(mode="semantic", precision="int16", nprobe=bad)
+
+        # Incremental edits on top of the IVF base stay in DeltaMatrix without rebuilding IVF.
+        delta_edits = [
+            {"id": "d0000_tie", "text": "delta tie", "emb": vecs[50]},
+            {"id": "d0050", "text": "overwritten tie leader", "emb": -vecs[50]},
+            {"id": "d0250", "text": "removed embedding"},
+            {"id": "z_new", "text": "new exact match", "emb": queries[2]["emb"]},
+        ]
+        idx.index_documents(delta_edits)
+        assert list((tmp_path / "large.db.dowse" / "vectors").glob("int16-v*")) == ivf_dirs
+        delta_batch = idx.batch_search(mode="semantic", precision="int16", top_k=10, include_documents=False)
+        assert isinstance(idx._vectors._entries["int16"].matrix, DeltaMatrix)
+        assert delta_batch["q0"][0].id == "d0000_tie"
+        assert "d0050" not in [h.id for h in delta_batch["q0"]]
+        assert "d0250" not in [h.id for h in delta_batch["q0"]]
+        assert delta_batch["q2"][0].id == "z_new"
+        # Approximate nprobe also immediately finds newly added delta hits.
+        assert idx.search("", query_embedding=queries[2]["emb"], mode="semantic", precision="int16", top_k=3, nprobe=4)[0].id == "z_new"
+
+        # optimize() compacts IVF to the new version, prunes the old dir, and matches delta results bit-for-bit.
+        idx.optimize()
+        new_ivf_dirs = list((tmp_path / "large.db.dowse" / "vectors").glob("int16-v*"))
+        assert len(new_ivf_dirs) == 1 and new_ivf_dirs != ivf_dirs
+        assert (new_ivf_dirs[0] / "int16-centroids.npy").is_file()
+        compacted_batch = idx.batch_search(mode="semantic", precision="int16", top_k=10, include_documents=False)
+        assert compacted_batch == delta_batch

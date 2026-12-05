@@ -1,10 +1,11 @@
 """dowsedb — lexical (Tantivy/BM25), semantic (Numba), and hybrid (RRF) search over SQLite.
 
 Public surface: ``Index.open()``, ``add_model()``, ``index_documents()``,
-``index_queries()``, ``batch()``, ``warm_writer()``, ``flush()``, ``sync()``,
-``search()``, ``batch_search()``, ``snippet()``, ``highlight()``, and mapping
-views ``documents``, ``queries``, ``document_embeddings[_binary|_int4|_int8|_int16|_float]``,
-and ``query_embeddings[_binary|_int4|_int8|_int16|_float]``.
+``index_queries()``, ``batch()``, ``warm_writer()``, ``flush()``, ``optimize()``,
+``optimize_fts()``, ``sync()``, ``search()``, ``batch_search()``, ``snippet()``,
+``highlight()``, and mapping views ``documents``, ``queries``,
+``document_embeddings[_binary|_int4|_int8|_int16|_float]``, and
+``query_embeddings[_binary|_int4|_int8|_int16|_float]``.
 
 ``search``/``batch_search`` take orthogonal ``mode`` (``"lexical"``, ``"semantic"``,
 ``"hybrid"``), ``precision`` (``"binary"``, ``"int4"``, ``"int8"``, ``"int16"``,
@@ -13,6 +14,7 @@ and ``query_embeddings[_binary|_int4|_int8|_int16|_float]``.
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -24,6 +26,7 @@ from .storage import analyzers as lexical_analyzers
 from .storage import indexing
 from .storage import lexical as lexical_store
 from .storage import sqlite as sqlite_store
+from .storage import vector_store
 from .storage import vectors as vector_storage
 from .storage.tables import EmbeddingTable, PayloadTable, rows_from
 
@@ -53,6 +56,8 @@ class Index:
         *,
         backend: str = "sqlite",
         conn=None,
+        readonly: bool = False,
+        cache_dir: "str | Path | None" = None,
         wal: bool = False,
         warm_writer: bool = False,
         lexical_threads: "int | None" = None,
@@ -61,44 +66,62 @@ class Index:
         tokenizer=None,
         **connect_kwargs,
     ):
+        if readonly and (wal or warm_writer):
+            raise ValueError("Cannot combine readonly=True with wal=True or warm_writer=True")
         if conn is not None:
             if backend not in sqlite_store.BACKENDS:
                 raise ValueError(f"Unknown backend {backend!r}; expected one of {sqlite_store.BACKENDS}")
             if connect_kwargs:
                 raise ValueError("Cannot pass connection options alongside an existing conn")
             self.db_path = db_path
+            cache_root = sqlite_store.sidecar_root(self.db_path, cache_dir)
             self.conn = conn
             self._owns_conn = False
         else:
             self.db_path = "idx.db" if db_path is None else db_path
-            self.conn = sqlite_store.connect(self.db_path, backend=backend, **connect_kwargs)
+            if readonly and sqlite_store.is_memory_db(self.db_path):
+                raise ValueError("Cannot open an in-memory database in readonly mode")
+            cache_root = sqlite_store.sidecar_root(self.db_path, cache_dir)
+            self.conn = sqlite_store.connect(self.db_path, backend=backend, readonly=readonly, **connect_kwargs)
             self._owns_conn = True
+        self._readonly = readonly
+        self.cache_dir = cache_root
+        self._model: "SentenceEmbedding | None" = None
+        self._committed_read = False
+        self._batch_depth = 0
+        self._batch_lexical_updates: list = []
+        self._lexical = None
+        self._vectors = vector_store.VectorStore(
+            None if cache_root is None else cache_root / "vectors", readonly=readonly
+        )
         try:
-            self._configure()
-            if wal:
-                sqlite_store.configure_wal(self.conn)
-            sqlite_store.create_tables(self.conn)
+            if not readonly:
+                if wal:
+                    sqlite_store.configure_wal(self.conn)
+                sqlite_store.create_tables(self.conn)
             lexical_cfg, custom_tok = lexical_analyzers.resolve_lexical_config(
-                self.conn, language=language, languages=languages, tokenizer=tokenizer
+                self.conn, language=language, languages=languages, tokenizer=tokenizer, readonly=readonly
             )
             self._lexical = lexical_store.TantivyStore(
-                lexical_store.sidecar_path(self.db_path),
+                None if cache_root is None else cache_root / "tantivy",
                 config=lexical_cfg,
                 custom_tokenizer=custom_tok,
+                readonly=readonly,
                 warm_writer=warm_writer,
                 threads=lexical_threads,
+                index_id=sqlite_store.index_id(self.conn),
             )
         except BaseException:
+            self._vectors.close()
+            if self._lexical is not None:
+                self._lexical.close()
             if self._owns_conn:
                 self.conn.close()
             raise
 
-    def _configure(self) -> None:
-        self._model: "SentenceEmbedding | None" = None
-        self._committed_read = False
-        self._live_cache = vector_storage.LiveCache()
-        self._batch_depth = 0
-        self._batch_lexical_updates: list = []
+    def _check_writable(self) -> None:
+        if self._readonly:
+            raise sqlite3.OperationalError("attempt to write a readonly database")
 
     @classmethod
     def open(
@@ -108,6 +131,8 @@ class Index:
         fast_json: bool = True,
         backend: str = "sqlite",
         conn=None,
+        readonly: bool = False,
+        cache_dir: "str | Path | None" = None,
         wal: bool = False,
         warm_writer: bool = False,
         lexical_threads: "int | None" = None,
@@ -118,26 +143,18 @@ class Index:
     ) -> "Index":
         """Open or create an index.
 
-        Defaults to a universal multilingual lexical analyzer (Unicode + diacritic/
-        ligature folding + CJK/Indic handling). Pass ``language="english"`` (or any
-        supported Snowball stemmer) for single-language stemming, ``languages=("en", "de", ...)``
-        for per-document multilingual stemming, or ``tokenizer=...`` for a custom
-        ``tantivy.TextAnalyzer`` or Python callable. Also supports ``wal=True``,
-        ``warm_writer=True``, ``lexical_threads=N``, ``backend="libsql"``, and ``conn=...``.
+        Defaults to a universal multilingual lexical analyzer and a unified rebuildable
+        sidecar (``<db>.dowse/`` or ``cache_dir``) storing Tantivy segments and memmapped
+        vector/IVF files. Pass ``readonly=True`` for concurrent read-only handles,
+        ``language=...`` / ``languages=...`` / ``tokenizer=...`` for lexical analyzers,
+        ``wal=True``, ``warm_writer=True``, ``lexical_threads=N``, ``backend="libsql"``,
+        or ``conn=...``.
         """
-        kwargs = dict(
-            backend=backend,
-            wal=wal,
-            warm_writer=warm_writer,
-            lexical_threads=lexical_threads,
-            language=language,
-            languages=languages,
-            tokenizer=tokenizer,
-            **connect_kwargs,
+        index = cls(
+            db_path=db_path, backend=backend, conn=conn, readonly=readonly, cache_dir=cache_dir,
+            wal=wal, warm_writer=warm_writer, lexical_threads=lexical_threads,
+            language=language, languages=languages, tokenizer=tokenizer, **connect_kwargs,
         )
-        if conn is not None:
-            kwargs["conn"] = conn
-        index = cls(db_path=db_path, **kwargs)
         if not fast_json:
             index._decode_payload = json.loads
         return index
@@ -172,65 +189,21 @@ class Index:
         """Read-only mapping ``{query_id: query_dict}``."""
         return PayloadTable(self.conn, "queries", self._decode_payload)
 
-    @property
-    def document_embeddings(self) -> EmbeddingTable:
-        """Read-only mapping ``{doc_id: int16 ndarray}`` of default document embeddings."""
-        return EmbeddingTable(self.conn, "documents", "int16")
+    def _emb_table(self, collection: str, precision: str) -> EmbeddingTable:
+        return EmbeddingTable(self.conn, collection, precision)
 
-    @property
-    def document_embeddings_int16(self) -> EmbeddingTable:
-        """Read-only mapping ``{doc_id: int16 ndarray}`` of int16 document embeddings."""
-        return EmbeddingTable(self.conn, "documents", "int16")
-
-    @property
-    def document_embeddings_float(self) -> EmbeddingTable:
-        """Read-only mapping ``{doc_id: float32 ndarray}`` of float32 document embeddings."""
-        return EmbeddingTable(self.conn, "documents", "float")
-
-    @property
-    def document_embeddings_binary(self) -> EmbeddingTable:
-        """Read-only mapping ``{doc_id: uint8 ndarray}`` of packed binary document embeddings."""
-        return EmbeddingTable(self.conn, "documents", "binary")
-
-    @property
-    def document_embeddings_int8(self) -> EmbeddingTable:
-        """Read-only mapping ``{doc_id: int8 ndarray}`` of int8 document embeddings."""
-        return EmbeddingTable(self.conn, "documents", "int8")
-
-    @property
-    def document_embeddings_int4(self) -> EmbeddingTable:
-        """Read-only mapping ``{doc_id: uint8 ndarray}`` of packed int4 document embeddings."""
-        return EmbeddingTable(self.conn, "documents", "int4")
-
-    @property
-    def query_embeddings(self) -> EmbeddingTable:
-        """Read-only mapping ``{query_id: int16 ndarray}`` of default query embeddings."""
-        return EmbeddingTable(self.conn, "queries", "int16")
-
-    @property
-    def query_embeddings_int16(self) -> EmbeddingTable:
-        """Read-only mapping ``{query_id: int16 ndarray}`` of int16 query embeddings."""
-        return EmbeddingTable(self.conn, "queries", "int16")
-
-    @property
-    def query_embeddings_float(self) -> EmbeddingTable:
-        """Read-only mapping ``{query_id: float32 ndarray}`` of float32 query embeddings."""
-        return EmbeddingTable(self.conn, "queries", "float")
-
-    @property
-    def query_embeddings_binary(self) -> EmbeddingTable:
-        """Read-only mapping ``{query_id: uint8 ndarray}`` of packed binary query embeddings."""
-        return EmbeddingTable(self.conn, "queries", "binary")
-
-    @property
-    def query_embeddings_int8(self) -> EmbeddingTable:
-        """Read-only mapping ``{query_id: int8 ndarray}`` of int8 query embeddings."""
-        return EmbeddingTable(self.conn, "queries", "int8")
-
-    @property
-    def query_embeddings_int4(self) -> EmbeddingTable:
-        """Read-only mapping ``{query_id: uint8 ndarray}`` of packed int4 query embeddings."""
-        return EmbeddingTable(self.conn, "queries", "int4")
+    document_embeddings = property(lambda self: self._emb_table("documents", "int16"), doc="Default (int16) document embeddings.")
+    document_embeddings_int16 = property(lambda self: self._emb_table("documents", "int16"), doc="int16 document embeddings.")
+    document_embeddings_float = property(lambda self: self._emb_table("documents", "float"), doc="float32 document embeddings.")
+    document_embeddings_binary = property(lambda self: self._emb_table("documents", "binary"), doc="Packed binary document embeddings.")
+    document_embeddings_int8 = property(lambda self: self._emb_table("documents", "int8"), doc="int8 document embeddings.")
+    document_embeddings_int4 = property(lambda self: self._emb_table("documents", "int4"), doc="Packed int4 document embeddings.")
+    query_embeddings = property(lambda self: self._emb_table("queries", "int16"), doc="Default (int16) query embeddings.")
+    query_embeddings_int16 = property(lambda self: self._emb_table("queries", "int16"), doc="int16 query embeddings.")
+    query_embeddings_float = property(lambda self: self._emb_table("queries", "float"), doc="float32 query embeddings.")
+    query_embeddings_binary = property(lambda self: self._emb_table("queries", "binary"), doc="Packed binary query embeddings.")
+    query_embeddings_int8 = property(lambda self: self._emb_table("queries", "int8"), doc="int8 query embeddings.")
+    query_embeddings_int4 = property(lambda self: self._emb_table("queries", "int4"), doc="Packed int4 query embeddings.")
 
     # -- indexing ------------------------------------------------------------
 
@@ -255,6 +228,7 @@ class Index:
         ``languages`` stemming is enabled, each row's ``lang_field`` (default ``"lang"``)
         routes it to the matching Snowball stemmer. Each batch commits atomically.
         """
+        self._check_writable()
         indexing.index_rows(
             self.conn, rows_from(source, self._decode_payload), table="documents",
             id_field=id_field, text_field=text_field, embedding_field=embedding_field,
@@ -280,6 +254,7 @@ class Index:
         store_int4_embeddings: bool = False,
     ) -> None:
         """Index test queries, mirroring :meth:`index_documents`."""
+        self._check_writable()
         indexing.index_rows(
             self.conn, rows_from(source, self._decode_payload), table="queries",
             id_field=id_field, text_field=text_field, embedding_field=embedding_field,
@@ -289,9 +264,13 @@ class Index:
             model=self._model, in_batch=self._batch_depth > 0,
         )
 
-    @contextmanager
     def batch(self):
         """Group multiple indexing/metadata calls into one SQLite transaction and one Tantivy commit."""
+        self._check_writable()
+        return self._batch_context()
+
+    @contextmanager
+    def _batch_context(self):
         self._batch_depth += 1
         outermost = self._batch_depth == 1
         try:
@@ -312,18 +291,30 @@ class Index:
         finally:
             self._batch_depth -= 1
 
-    @contextmanager
     def warm_writer(self):
         """Keep a reusable Tantivy writer open across commits (fast interleaved writes + lexical reads)."""
+        self._check_writable()
+        return self._warm_writer_context()
+
+    @contextmanager
+    def _warm_writer_context(self):
         with self._lexical.warm_writer_session(self.conn, self._decode_payload):
             yield self
 
     def flush(self) -> None:
         """Commit any buffered Tantivy writes immediately."""
+        self._check_writable()
         self._lexical.flush(self.conn, self._decode_payload)
+
+    def optimize(self) -> None:
+        """Merge Tantivy segments and compact memmapped vector sidecars (including IVF) to current version."""
+        self._check_writable()
+        indexing.optimize_fts(self.conn, self._lexical, self._decode_payload)
+        self._vectors.optimize(self.conn)
 
     def optimize_fts(self) -> None:
         """Merge Tantivy index segments after bulk edits. Run on a writable index."""
+        self._check_writable()
         indexing.optimize_fts(self.conn, self._lexical, self._decode_payload)
 
     def update_metadata(
@@ -339,10 +330,11 @@ class Index:
         Map each existing document ID to its metadata changes. Supply the same field
         names used for indexing. A missing document or invalid patch rolls back the batch.
         """
+        self._check_writable()
         indexing.update_metadata(
             self.conn,
             self.documents,
-            self._live_cache,
+            self._vectors,
             updates,
             id_field=id_field,
             text_field=text_field,
@@ -439,32 +431,31 @@ class Index:
             pre=pre, post=post, limit=limit, language=language,
         )
 
-    # -- internal hooks shared with Snapshot ---------------------------------
-
-    def _is_snapshot(self) -> bool:
-        return sqlite_store.is_snapshot(self.conn)
+    # -- internal hooks ------------------------------------------------------
 
     def _dimension(self, table: str) -> "int | None":
         return vector_storage.vector_dimension(self.conn, table)
 
     def _matrix(self, precision: str, dim: int):
-        return self._live_cache.get(self.conn, precision, dim)
+        return self._vectors.get(self.conn, precision, dim)
 
     def sync(self) -> None:
         """Synchronize a libSQL embedded replica with its remote primary and refresh cached indexes."""
+        if self._readonly:
+            raise NotImplementedError("sync() is not supported on readonly indexes")
         sync_fn = getattr(self.conn, "sync", None)
         if sync_fn is None:
             raise NotImplementedError("sync() is only supported on libsql connections")
         self._lexical.flush(self.conn, self._decode_payload)
         sync_fn()
         # In-process replica sync may not bump PRAGMA data_version on the same handle.
-        self._live_cache.clear()
+        self._vectors.clear()
         self._lexical.invalidate()
 
     def close(self) -> None:
         try:
             self._lexical.close(self.conn, self._decode_payload)
         finally:
+            self._vectors.close()
             if self._owns_conn:
                 self.conn.close()
-            self._live_cache.clear()

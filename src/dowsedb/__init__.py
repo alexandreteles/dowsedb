@@ -2,9 +2,8 @@
 
 from .core import Index
 from .models import Run, SearchResult, SentenceEmbedding
-from .snapshot import Snapshot
 
-__all__ = ["Index", "Run", "SearchResult", "SentenceEmbedding", "Snapshot"]
+__all__ = ["Index", "Run", "SearchResult", "SentenceEmbedding"]
 
 try:
     from importlib.metadata import version as _version

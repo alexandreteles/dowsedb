@@ -14,24 +14,15 @@ from . import sqlite as sqlite_store
 
 _VERSION_FILE = ".dowse_version"
 _CONFIG_FILE = ".dowse_config"
+_INDEX_ID_FILE = ".dowse_id"
 _MIN_HEAP_PER_THREAD = 15_000_000
 _BULK_HEAP_PER_THREAD = 32_000_000
 _MAX_AUTO_THREADS = 8
 _PENDING_FLUSH_DOCS = 4096
 
-# Process-local registry so multiple Index handles on the same directory
+# Process-local registry so multiple writable Index handles on the same directory
 # flush pending writes / hand off warm writers cleanly without LockBusy.
 _LIVE_STORES: dict[Path, weakref.WeakSet["TantivyStore"]] = {}
-
-
-def sidecar_path(db_path: "str | Path | None") -> "Path | None":
-    """Return the on-disk Tantivy sidecar directory for *db_path*, or ``None`` for in-memory stores."""
-    if db_path is None:
-        return None
-    raw = str(db_path)
-    if not raw or raw == ":memory:" or raw.startswith("file::memory:"):
-        return None
-    return Path(f"{raw}.tantivy")
 
 
 def _writer_config(doc_count: int, configured_threads: "int | None" = None, *, bulk: bool = False) -> tuple[int, int]:
@@ -91,7 +82,8 @@ class TantivyStore:
 
     def __init__(
         self, directory: "Path | None", *, config: "analyzers.LexicalConfig | None" = None,
-        custom_tokenizer=None, readonly: bool = False, warm_writer: bool = False, threads: "int | None" = None,
+        custom_tokenizer=None, readonly: bool = False, warm_writer: bool = False,
+        threads: "int | None" = None, index_id: str = "",
     ):
         if threads is not None and (isinstance(threads, bool) or threads < 1):
             raise ValueError("lexical_threads must be a positive integer")
@@ -104,63 +96,49 @@ class TantivyStore:
         self._warm_writer_enabled = warm_writer
         self._warm_writer_depth = 0
         self._threads = threads
+        self._index_id = index_id
+        self._synced_id = index_id
         self._index: "tantivy.Index | None" = None
+        self._index_on_disk = False
         self._writer = None
         self._writer_threads = 0
         self._synced_version: "int | None" = None
         self._last_stamp: "tuple[int, int] | None" = None
         self._needs_reload = False
 
-        # Deferred Tantivy updates already durably committed to SQLite.
-        self._pending_base_version: "int | None" = None
-        self._pending_target_version: "int | None" = None
         self._pending_deletes: set[str] = set()
         self._pending_docs: dict[str, tuple[str, "str | None"]] = {}
-        self._pending_conn = None
-        self._pending_decode = None
+        self._clear_pending()
 
         if self._dir is None:
             self._index = analyzers.create_index(self.schema, self.config, self.custom_tokenizer)
             self._synced_version = 0
-        elif readonly:
-            self._index = analyzers.open_index(self._dir, self.config, self.custom_tokenizer)
-            self.schema = self._index.schema
         else:
-            _LIVE_STORES.setdefault(self._dir, weakref.WeakSet()).add(self)
-            if self._dir.exists() and (self._dir / "meta.json").is_file() and self._disk_matches_config():
+            if not readonly:
+                _LIVE_STORES.setdefault(self._dir, weakref.WeakSet()).add(self)
+            if self._disk_meta_ready(self._index_id):
                 self._index = analyzers.open_index(self._dir, self.config, self.custom_tokenizer)
+                self._index_on_disk = True
                 self._synced_version = self._read_disk_version()
-
-    @classmethod
-    def open_readonly(cls, directory: Path, *, config: "analyzers.LexicalConfig | None" = None, custom_tokenizer=None) -> "TantivyStore":
-        return cls(directory, config=config, custom_tokenizer=custom_tokenizer, readonly=True)
-
-    @classmethod
-    def build_snapshot(
-        cls, conn, decode_payload, directory: Path, *,
-        config: "analyzers.LexicalConfig | None" = None, custom_tokenizer=None, threads: "int | None" = None,
-    ) -> None:
-        """Build a clean, merged Tantivy index at *directory* from *conn*'s documents table."""
-        resolved_config = config or analyzers.LexicalConfig()
-        directory.mkdir(parents=True, exist_ok=True)
-        index = analyzers.create_index(analyzers.build_schema(resolved_config), resolved_config, custom_tokenizer, path=directory)
-        _populate_from_sqlite(
-            index, conn, decode_payload, resolved_config,
-            custom_tokenizer=custom_tokenizer, threads=threads, clear_existing=False, finalize=True,
-        )
-        (directory / _CONFIG_FILE).write_text(resolved_config.to_json(), encoding="utf-8")
 
     @property
     def _keep_writer_alive(self) -> bool:
         return self._warm_writer_enabled or self._warm_writer_depth > 0
 
     def _clear_pending(self) -> None:
-        self._pending_base_version = None
-        self._pending_target_version = None
+        self._pending_base_version: "int | None" = None
+        self._pending_target_version: "int | None" = None
         self._pending_deletes.clear()
         self._pending_docs.clear()
         self._pending_conn = None
         self._pending_decode = None
+
+    def _drain_pending(self):
+        deletes = list(self._pending_deletes)
+        docs = [(doc_id, text, lang) for doc_id, (text, lang) in self._pending_docs.items()]
+        base_ver, target_ver = self._pending_base_version, self._pending_target_version
+        self._clear_pending()
+        return base_ver, target_ver, deletes, docs
 
     def _release_writer(self, *, wait_merges: bool = False) -> None:
         writer = self._writer
@@ -172,39 +150,46 @@ class TantivyStore:
             del writer
 
     def _handoff_other_stores(self) -> None:
-        if self._dir is None:
-            return
-        peers = _LIVE_STORES.get(self._dir)
-        if not peers:
-            return
-        for peer in list(peers):
+        peers = _LIVE_STORES.get(self._dir) if self._dir is not None else None
+        for peer in list(peers or ()):
             if peer is self:
                 continue
             if peer._pending_docs and peer._pending_conn is not None:
                 peer.flush(peer._pending_conn, peer._pending_decode)
             peer._release_writer()
 
-    def _read_disk_version(self) -> "int | None":
+    def _read_disk_text(self, filename: str) -> "str | None":
         if self._dir is None:
             return None
-        path = self._dir / _VERSION_FILE
-        if not path.is_file():
+        path = self._dir / filename
+        return path.read_text(encoding="utf-8").strip() if path.is_file() else None
+
+    def _read_disk_version(self) -> "int | None":
+        raw = self._read_disk_text(_VERSION_FILE)
+        if raw is None:
             return None
         try:
-            return int(path.read_text(encoding="utf-8").strip())
+            return int(raw)
         except ValueError:
             return None
 
-    def _disk_matches_config(self) -> bool:
-        if self._dir is None:
-            return True
-        path = self._dir / _CONFIG_FILE
-        return path.is_file() and path.read_text(encoding="utf-8").strip() == self._config_json
+    def _read_disk_id(self) -> str:
+        return self._read_disk_text(_INDEX_ID_FILE) or ""
 
-    def _write_disk_state(self, version: int) -> None:
+    def _disk_matches_config(self) -> bool:
+        return self._dir is None or self._read_disk_text(_CONFIG_FILE) == self._config_json
+
+    def _write_disk_state(self, version: int, index_id: str) -> None:
         if self._dir is not None:
             (self._dir / _CONFIG_FILE).write_text(self._config_json, encoding="utf-8")
+            (self._dir / _INDEX_ID_FILE).write_text(index_id, encoding="utf-8")
             (self._dir / _VERSION_FILE).write_text(str(version), encoding="utf-8")
+
+    def _mark_synced(self, version: int, db_id: str, stamp: "tuple[int, int] | None", *, reload_needed: bool = False) -> None:
+        self._synced_version = version
+        self._synced_id = db_id
+        self._needs_reload = reload_needed
+        self._last_stamp = stamp
 
     def _ensure_open(self) -> tantivy.Index:
         if self._index is not None:
@@ -212,6 +197,7 @@ class TantivyStore:
         assert self._dir is not None
         self._dir.mkdir(parents=True, exist_ok=True)
         self._index = analyzers.create_index(self.schema, self.config, self.custom_tokenizer, path=self._dir)
+        self._index_on_disk = True
         return self._index
 
     def _open_for_rebuild(self) -> tuple[tantivy.Index, bool]:
@@ -229,7 +215,7 @@ class TantivyStore:
         self._dir.mkdir(parents=True, exist_ok=True)
         return analyzers.create_index(self.schema, self.config, self.custom_tokenizer, path=self._dir), False
 
-    def _rebuild_from_sqlite(self, conn, decode_payload, target_version: int) -> None:
+    def _rebuild_from_sqlite(self, conn, decode_payload, target_version: int, db_id: str) -> None:
         self._handoff_other_stores()
         self._release_writer(wait_merges=True)
         self._clear_pending()
@@ -239,30 +225,34 @@ class TantivyStore:
             threads=self._threads, clear_existing=existing_index, finalize=self._dir is not None,
         )
         self._index = index
-        self._synced_version = target_version
-        self._needs_reload = True
-        self._write_disk_state(target_version)
+        self._index_on_disk = self._dir is not None
+        self._index_id = db_id
+        self._mark_synced(target_version, db_id, None, reload_needed=True)
+        self._write_disk_state(target_version, db_id)
 
-    def _disk_aligned_at(self, version: int) -> bool:
-        assert self._dir is not None
-        return self._read_disk_version() == version and (self._dir / "meta.json").is_file() and self._disk_matches_config()
+    def _disk_meta_ready(self, index_id: str) -> bool:
+        return (
+            self._dir is not None
+            and (self._dir / "meta.json").is_file()
+            and self._disk_matches_config()
+            and self._read_disk_id() == index_id
+        )
 
-    def _prepare_incremental_index(self, base_version: int) -> "tantivy.Index | None":
-        """Return an open index aligned at *base_version*, or ``None`` if a rebuild is required."""
-        if self._dir is not None:
-            if self._disk_aligned_at(base_version):
-                index = self._ensure_open()
-                self._synced_version = base_version
-                return index
-            if base_version == 0 and not (self._dir / "meta.json").is_file():
-                index = self._ensure_open()
-                self._synced_version = 0
-                self._write_disk_state(0)
-                return index
-            return None
-        if self._synced_version == base_version:
-            assert self._index is not None
-            return self._index
+    def _disk_aligned_at(self, version: int, index_id: str) -> bool:
+        return self._read_disk_version() == version and self._disk_meta_ready(index_id)
+
+    def _prepare_incremental_index(self, base_version: int, db_id: str) -> "tantivy.Index | None":
+        """Return an open index aligned at *(base_version, db_id)*, or ``None`` if a rebuild is required."""
+        if self._dir is None:
+            return self._index if self._synced_version == base_version else None
+        if self._disk_aligned_at(base_version, db_id):
+            self._synced_version, self._synced_id = base_version, db_id
+            return self._ensure_open()
+        if base_version == 0 and not (self._dir / "meta.json").is_file():
+            index = self._ensure_open()
+            self._synced_version, self._synced_id = 0, db_id
+            self._write_disk_state(0, db_id)
+            return index
         return None
 
     def stage_batch(
@@ -289,21 +279,16 @@ class TantivyStore:
         if self._readonly or not self._pending_docs:
             return
         self._handoff_other_stores()
-        base_version = self._pending_base_version
-        target_version = self._pending_target_version
+        base_version, target_version, deletes, docs = self._drain_pending()
         assert base_version is not None and target_version is not None
-        deletes = list(self._pending_deletes)
-        docs = [(doc_id, text, doc_lang) for doc_id, (text, doc_lang) in self._pending_docs.items()]
-        self._clear_pending()
-
-        if self._dir is not None and self._disk_aligned_at(target_version):
+        db_id = sqlite_store.index_id(conn)
+        if self._dir is not None and self._disk_aligned_at(target_version, db_id):
             self._ensure_open()
-            self._synced_version = target_version
-            self._needs_reload = True
+            self._mark_synced(target_version, db_id, self._last_stamp, reload_needed=True)
             return
-        index = self._prepare_incremental_index(base_version)
+        index = self._prepare_incremental_index(base_version, db_id)
         if index is None:
-            self._rebuild_from_sqlite(conn, decode_payload, sqlite_store.lexical_version(conn))
+            self._rebuild_from_sqlite(conn, decode_payload, sqlite_store.lexical_version(conn), db_id)
             return
 
         heap, num_threads = _writer_config(len(docs), self._threads)
@@ -321,16 +306,14 @@ class TantivyStore:
             if writer is not self._writer:
                 del writer
 
-        self._synced_version = target_version
-        self._needs_reload = True
-        self._write_disk_state(target_version)
+        self._mark_synced(target_version, db_id, self._last_stamp, reload_needed=True)
+        self._write_disk_state(target_version, db_id)
 
     @contextmanager
     def bulk_session(self, conn, decode_payload):
         """Stream multiple committed SQLite batches into one parallel Tantivy writer and single commit."""
-        writer = None
-        target_version: "int | None" = None
-        needs_rebuild = False
+        writer, target_version, needs_rebuild = None, None, False
+        db_id = sqlite_store.index_id(conn)
 
         def feed(existing_ids, text_batch, prev_version: int, new_version: int) -> None:
             nonlocal writer, target_version, needs_rebuild
@@ -341,19 +324,14 @@ class TantivyStore:
                 return
             if writer is None:
                 self._handoff_other_stores()
-                prior_deletes: list[str] = []
-                prior_docs: list[tuple[str, str, "str | None"]] = []
-                base_version = prev_version
+                prior_deletes, prior_docs, base_version = [], [], prev_version
                 if self._pending_docs:
-                    if self._pending_target_version == prev_version and self._pending_base_version is not None:
-                        base_version = self._pending_base_version
-                        prior_deletes = list(self._pending_deletes)
-                        prior_docs = [(doc_id, text, lang) for doc_id, (text, lang) in self._pending_docs.items()]
-                    self._clear_pending()
-                index = self._prepare_incremental_index(base_version)
+                    p_base, p_target, p_del, p_docs = self._drain_pending()
+                    if p_target == prev_version and p_base is not None:
+                        base_version, prior_deletes, prior_docs = p_base, p_del, p_docs
+                index = self._prepare_incremental_index(base_version, db_id)
                 if index is None:
-                    needs_rebuild = True
-                    target_version = new_version
+                    needs_rebuild, target_version = True, new_version
                     return
                 self._release_writer()
                 heap, num_threads = _writer_config(len(text_batch), self._threads, bulk=True)
@@ -361,9 +339,7 @@ class TantivyStore:
                 _write_docs(writer, prior_deletes, prior_docs, self.config, self.custom_tokenizer)
             elif prev_version != target_version:
                 _abort_writer(writer)
-                writer = None
-                needs_rebuild = True
-                target_version = new_version
+                writer, needs_rebuild, target_version = None, True, new_version
                 return
             _write_docs(writer, existing_ids, text_batch, self.config, self.custom_tokenizer)
             target_version = new_version
@@ -375,17 +351,14 @@ class TantivyStore:
                 _abort_writer(writer)
             raise
         if needs_rebuild:
-            self._rebuild_from_sqlite(conn, decode_payload, sqlite_store.lexical_version(conn))
-            self._last_stamp = None
+            self._rebuild_from_sqlite(conn, decode_payload, sqlite_store.lexical_version(conn), db_id)
         elif writer is not None and target_version is not None:
             try:
                 writer.commit()
             finally:
                 del writer
-            self._synced_version = target_version
-            self._needs_reload = True
-            self._last_stamp = None
-            self._write_disk_state(target_version)
+            self._mark_synced(target_version, db_id, None, reload_needed=True)
+            self._write_disk_state(target_version, db_id)
 
     def commit_batches(self, conn, decode_payload, updates) -> None:
         """Commit queued ``Index.batch()`` lexical updates in one Tantivy commit."""
@@ -405,7 +378,7 @@ class TantivyStore:
     def warm_writer_session(self, conn, decode_payload):
         """Keep a reusable ``IndexWriter`` alive across commits for interleaved write/read loops."""
         if self._readonly:
-            raise PermissionError("Cannot acquire a writer on a read-only snapshot")
+            raise PermissionError("Cannot acquire a writer on a read-only index")
         self._warm_writer_depth += 1
         try:
             yield
@@ -417,11 +390,41 @@ class TantivyStore:
                 if not self._warm_writer_enabled:
                     self._release_writer()
 
+    def _ensure_readonly_synced(self, conn, decode_payload) -> tantivy.Index:
+        stamp = sqlite_store.connection_stamp(conn)
+        if self._index is not None and self._last_stamp == stamp:
+            return self._index
+        db_version, db_id = sqlite_store.lexical_version(conn), sqlite_store.index_id(conn)
+        if self._dir is not None and self._disk_aligned_at(db_version, db_id):
+            try:
+                if self._index_on_disk and self._index is not None and self._synced_id == db_id:
+                    if self._synced_version != db_version or self._needs_reload:
+                        self._index.reload()
+                else:
+                    self._index = analyzers.open_index(self._dir, self.config, self.custom_tokenizer)
+                    self._index_on_disk = True
+                self._mark_synced(db_version, db_id, stamp)
+                return self._index
+            except Exception:
+                self._index, self._index_on_disk = None, False
+        if not self._index_on_disk and self._index is not None and self._synced_version == db_version and self._synced_id == db_id:
+            self._last_stamp = stamp
+            return self._index
+        # Disk sidecar is missing or behind SQLite: serve an in-memory copy without touching disk.
+        mem = analyzers.create_index(self.schema, self.config, self.custom_tokenizer)
+        _populate_from_sqlite(
+            mem, conn, decode_payload, self.config,
+            custom_tokenizer=self.custom_tokenizer, threads=self._threads, clear_existing=False, finalize=False,
+        )
+        mem.reload()
+        self._index, self._index_on_disk = mem, False
+        self._mark_synced(db_version, db_id, stamp)
+        return mem
+
     def ensure_synced(self, conn, decode_payload) -> tantivy.Index:
         """Guarantee Tantivy matches committed SQLite ``documents`` and reload reader lazily."""
         if self._readonly:
-            assert self._index is not None
-            return self._index
+            return self._ensure_readonly_synced(conn, decode_payload)
         self._handoff_other_stores()
         if self._pending_docs:
             self.flush(conn, decode_payload)
@@ -431,26 +434,22 @@ class TantivyStore:
                 self._index.reload()
                 self._needs_reload = False
             return self._index
-        db_version = sqlite_store.lexical_version(conn)
+        db_version, db_id = sqlite_store.lexical_version(conn), sqlite_store.index_id(conn)
         if self._dir is not None:
-            if self._disk_aligned_at(db_version):
+            if self._disk_aligned_at(db_version, db_id):
                 index = self._ensure_open()
-                if self._synced_version != db_version or self._needs_reload:
+                if self._synced_version != db_version or self._synced_id != db_id or self._needs_reload:
                     index.reload()
-                    self._synced_version = db_version
-                    self._needs_reload = False
-                self._last_stamp = stamp
+                self._mark_synced(db_version, db_id, stamp)
                 return index
             if db_version == 0 and self._index is None and not (self._dir / "meta.json").is_file():
                 index = self._ensure_open()
-                self._synced_version = 0
-                self._write_disk_state(0)
-                self._needs_reload = False
-                self._last_stamp = stamp
+                self._write_disk_state(0, db_id)
+                self._mark_synced(0, db_id, stamp)
                 return index
-            self._rebuild_from_sqlite(conn, decode_payload, db_version)
-        elif self._synced_version != db_version:
-            self._rebuild_from_sqlite(conn, decode_payload, db_version)
+            self._rebuild_from_sqlite(conn, decode_payload, db_version, db_id)
+        elif self._synced_version != db_version or self._synced_id != db_id:
+            self._rebuild_from_sqlite(conn, decode_payload, db_version, db_id)
         assert self._index is not None
         if self._needs_reload:
             self._index.reload()
