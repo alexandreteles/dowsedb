@@ -39,7 +39,7 @@ jobs:
           python-version: ${{ matrix.python }}
           enable-cache: true
 
-      - name: Install scrydb
+      - name: Install dowsedb
         run: |
           uv python install "${{ matrix.python }}"
           uv venv --python "${{ matrix.python }}" --python-preference only-managed

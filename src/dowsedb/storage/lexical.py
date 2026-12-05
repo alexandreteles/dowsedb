@@ -12,8 +12,8 @@ from ..vector.parallel import available_cores
 from . import analyzers
 from . import sqlite as sqlite_store
 
-_VERSION_FILE = ".scry_version"
-_CONFIG_FILE = ".scry_config"
+_VERSION_FILE = ".dowse_version"
+_CONFIG_FILE = ".dowse_config"
 _MIN_HEAP_PER_THREAD = 15_000_000
 _BULK_HEAP_PER_THREAD = 32_000_000
 _MAX_AUTO_THREADS = 8

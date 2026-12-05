@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import vectors
 
-SNAPSHOT_ID = 0x53435253  # SCRS
+SNAPSHOT_ID = 0x44575345  # DWSE
 BACKENDS = ("sqlite", "libsql")
 
 
@@ -32,7 +32,7 @@ def connect(
         except ImportError as exc:
             raise ImportError(
                 "The 'libsql' backend requires the optional libsql package. "
-                "Install it with: pip install 'scrydb[libsql]'"
+                "Install it with: pip install 'dowsedb[libsql]'"
             ) from exc
         target = Path(db_path).as_uri() + "?mode=ro&immutable=1" if readonly else str(db_path)
         return libsql.connect(target, **connect_kwargs)
@@ -89,20 +89,20 @@ def chunks(values, size: int = 900):
 @contextmanager
 def savepoint(conn: sqlite3.Connection):
     """Wrap writes or snapshot reads in a named SQLite savepoint."""
-    conn.execute("SAVEPOINT scry_edit")
+    conn.execute("SAVEPOINT dowse_edit")
     try:
         yield
     except BaseException:
         if conn.in_transaction:
             try:
-                conn.execute("ROLLBACK TO scry_edit")
-                conn.execute("RELEASE scry_edit")
+                conn.execute("ROLLBACK TO dowse_edit")
+                conn.execute("RELEASE dowse_edit")
             except (sqlite3.OperationalError, ValueError):
                 # libsql reports SQLite errors as ValueError.
                 pass
         raise
     else:
-        conn.execute("RELEASE scry_edit")
+        conn.execute("RELEASE dowse_edit")
 
 
 def read_transaction(method):
@@ -168,22 +168,22 @@ def create_tables(conn: sqlite3.Connection) -> None:
         "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
         "text_field TEXT NOT NULL DEFAULT 'text')"
     )
-    conn.execute("CREATE TABLE IF NOT EXISTS scry_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    conn.execute("INSERT OR IGNORE INTO scry_meta (key, value) VALUES ('lexical_version', '0')")
+    conn.execute("CREATE TABLE IF NOT EXISTS dowse_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('lexical_version', '0')")
     vectors.metadata(conn)
     conn.commit()
 
 
 def lexical_config(conn) -> "str | None":
-    if not table_exists(conn, "scry_meta"):
+    if not table_exists(conn, "dowse_meta"):
         return None
-    row = conn.execute("SELECT value FROM scry_meta WHERE key = 'lexical_config'").fetchone()
+    row = conn.execute("SELECT value FROM dowse_meta WHERE key = 'lexical_config'").fetchone()
     return row[0] if row is not None else None
 
 
 def set_lexical_config(conn, config_json: str) -> None:
     conn.execute(
-        "INSERT INTO scry_meta (key, value) VALUES ('lexical_config', ?) "
+        "INSERT INTO dowse_meta (key, value) VALUES ('lexical_config', ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (config_json,),
     )
@@ -195,14 +195,14 @@ def _has_lang_field_column(conn) -> bool:
 
 
 def lexical_version(conn) -> int:
-    row = conn.execute("SELECT value FROM scry_meta WHERE key = 'lexical_version'").fetchone()
+    row = conn.execute("SELECT value FROM dowse_meta WHERE key = 'lexical_version'").fetchone()
     return int(row[0]) if row is not None else 0
 
 
 def bump_lexical_version(conn) -> int:
     next_version = lexical_version(conn) + 1
     conn.execute(
-        "INSERT INTO scry_meta (key, value) VALUES ('lexical_version', ?) "
+        "INSERT INTO dowse_meta (key, value) VALUES ('lexical_version', ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (str(next_version),),
     )

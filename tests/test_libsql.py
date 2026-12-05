@@ -5,7 +5,7 @@ import sys
 import numpy as np
 import pytest
 
-from scrydb import Index, Snapshot, cli
+from dowsedb import Index, Snapshot, cli
 
 DIM = 16
 
@@ -30,7 +30,7 @@ def test_backend_validation_and_missing_libsql(tmp_path, monkeypatch):
         Index.open(tmp_path / "bad.db", backend="unknown")
 
     monkeypatch.setitem(sys.modules, "libsql", None)
-    with pytest.raises(ImportError, match=r"scrydb\[libsql\]"):
+    with pytest.raises(ImportError, match=r"dowsedb\[libsql\]"):
         Index.open(tmp_path / "missing.db", backend="libsql")
 
 

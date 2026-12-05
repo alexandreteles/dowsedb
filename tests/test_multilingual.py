@@ -6,8 +6,8 @@ import unicodedata
 import pytest
 import tantivy
 
-from scrydb import Index, Snapshot
-from scrydb.cli import main as cli_main
+from dowsedb import Index, Snapshot
+from dowsedb.cli import main as cli_main
 
 
 def test_multilingual_default_diacritics_ligatures_nfd_and_scripts(tmp_path):
@@ -283,8 +283,8 @@ def test_legacy_db_without_lang_field_or_lexical_config_upgrades_cleanly(tmp_pat
     db_path = tmp_path / "legacy.db"
     conn = sqlite3.connect(db_path)
     conn.execute("CREATE TABLE documents (rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, text_field TEXT NOT NULL DEFAULT 'text')")
-    conn.execute("CREATE TABLE scry_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    conn.execute("INSERT INTO scry_meta VALUES ('lexical_version', '1')")
+    conn.execute("CREATE TABLE dowse_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("INSERT INTO dowse_meta VALUES ('lexical_version', '1')")
     conn.execute(
         "INSERT INTO documents (id, payload, text_field) VALUES (?, ?, ?)",
         ("leg1", json.dumps({"id": "leg1", "text": "Schrödinger café 自然语言"}), "text"),

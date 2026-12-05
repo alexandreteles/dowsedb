@@ -339,16 +339,16 @@ def build_schema(config: LexicalConfig) -> tantivy.Schema:
     builder = tantivy.SchemaBuilder()
     builder.add_text_field("id", stored=True, tokenizer_name="raw")
     if config.mode == "custom":
-        tok_name = "raw" if config.custom_kind == "callable" else "scry_custom"
+        tok_name = "raw" if config.custom_kind == "callable" else "dowse_custom"
         builder.add_text_field("text", stored=False, tokenizer_name=tok_name)
         return builder.build()
 
-    text_tok = f"scry_stem_{config.language}" if config.mode == "language" else "scry_multi"
+    text_tok = f"dowse_stem_{config.language}" if config.mode == "language" else "dowse_multi"
     # Raw document text already lives in SQLite documents.payload; avoid duplicating it on disk.
     builder.add_text_field("text", stored=False, tokenizer_name=text_tok)
-    builder.add_text_field("text_cjk", stored=False, tokenizer_name="scry_cjk")
+    builder.add_text_field("text_cjk", stored=False, tokenizer_name="dowse_cjk")
     for lang in config.languages:
-        builder.add_text_field(f"text_{lang}", stored=False, tokenizer_name=f"scry_stem_{lang}")
+        builder.add_text_field(f"text_{lang}", stored=False, tokenizer_name=f"dowse_stem_{lang}")
     return builder.build()
 
 
@@ -358,18 +358,18 @@ def register_tokenizers(index: tantivy.Index, config: LexicalConfig, custom_toke
         if config.custom_kind == "analyzer":
             if not isinstance(custom_tokenizer, tantivy.TextAnalyzer):
                 raise ValueError("Custom tantivy.TextAnalyzer must be passed via tokenizer=... to open this index")
-            index.register_tokenizer("scry_custom", custom_tokenizer)
+            index.register_tokenizer("dowse_custom", custom_tokenizer)
         return
 
     if config.mode == "language":
         assert config.language is not None
-        index.register_tokenizer(f"scry_stem_{config.language}", _build_word_analyzer(config.language))
+        index.register_tokenizer(f"dowse_stem_{config.language}", _build_word_analyzer(config.language))
     else:
-        index.register_tokenizer("scry_multi", _build_word_analyzer(None))
+        index.register_tokenizer("dowse_multi", _build_word_analyzer(None))
 
-    index.register_tokenizer("scry_cjk", _build_special_script_analyzer())
+    index.register_tokenizer("dowse_cjk", _build_special_script_analyzer())
     for lang in config.languages:
-        index.register_tokenizer(f"scry_stem_{lang}", _build_word_analyzer(lang))
+        index.register_tokenizer(f"dowse_stem_{lang}", _build_word_analyzer(lang))
 
 
 def create_index(schema: tantivy.Schema, config: LexicalConfig, custom_tokenizer=None, path=None) -> tantivy.Index:

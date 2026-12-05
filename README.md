@@ -1,9 +1,9 @@
 <p align="center">
-    <img src="./docs/images/logo-light.png" width=250/>
-    <h1 align="center">scrydb</h1>
+    <img src="./docs/images/logo.png" width=250 alt="dowsedb logo"/>
+    <h1 align="center">dowsedb</h1>
 </p>
 
-``scrydb``'s purpose is making lexical, dense, and hybrid search fast with low hardware requirements. Documents, queries, and vector embeddings are stored in [SQLite](https://sqlite.org/) (or opt-in `libsql`), paired with a local [Tantivy](https://github.com/quickwit-oss/tantivy) full-text index sidecar.
+``dowsedb``'s purpose is making lexical, dense, and hybrid search fast with low hardware requirements. Documents, queries, and vector embeddings are stored in [SQLite](https://sqlite.org/) (or opt-in `libsql`), paired with a local [Tantivy](https://github.com/quickwit-oss/tantivy) full-text index sidecar.
 
 - Lexical search uses [Tantivy](https://github.com/quickwit-oss/tantivy) BM25 with a multilingual analyzer by default (Unicode, diacritic/ligature folding, CJK/Indic scripts), opt-in Snowball stemming (single-language or per-document), custom tokenizer hooks, fuzzy/prefix search, snippets, and highlighting (no SQLite FTS5 shadow tables).
 - Semantic search can use binary Hamming distance or int4, int8, int16 (default high-precision storage), or float32 cosine similarity. Use `rerank=True` (shorthand for `"int16"`) to score first-stage candidates with higher precision.
@@ -11,14 +11,14 @@
 
 The library is compatible with [Sentence Transformers](https://www.sbert.net/index.html). However, it is also possible to store precomputed embeddings for both queries and documents.
 
-> [!NOTE]  
-> The evaluation protocol, benchmark results, and examples are available at [`scrydb-eval`](https://github.com/breuert/scrydb-eval/), the corresponding resources are shared on [Hugging Face](https://huggingface.co/datasets/breuert/scrydb-eval). A preprint paper with more details is available at <https://arxiv.org/abs/2608.24060>. 
+> [!NOTE]
+> `dowsedb` started as a fork of [`scrydb`](https://github.com/breuert/scrydb) ([arXiv:2608.24060](https://arxiv.org/abs/2608.24060)) and has since diverged with a rewritten core engine (Tantivy multilingual lexical search, Numba SIMD/IVF vector search, multi-precision quantization, read-only snapshots, and opt-in `libsql`).
 
 ## Usage examples
 
-``scrydb`` can be used interactively as follows:
+``dowsedb`` can be used interactively as follows:
 ```python
-from scrydb import Index, SentenceEmbedding
+from dowsedb import Index, SentenceEmbedding
 
 with Index.open("idx.db") as index:
     index.add_model(SentenceEmbedding())
@@ -28,9 +28,9 @@ with Index.open("idx.db") as index:
 
 Batch search for Information Retrieval benchmarks with precomputed embeddings can be run as follows:
 ```python
-import scrydb
+import dowsedb
 
-idx = scrydb.Index.open("./path/to/index.db")
+idx = dowsedb.Index.open("./path/to/index.db")
 
 idx.index_documents(
     source="./path/to/corpus.jsonl",
@@ -62,7 +62,7 @@ scores for a TREC run.
 Use `idx.update_metadata({"d1": {"reviewed": True}})` to update document
 metadata. If you used custom field names for indexing, pass the same
 `id_field`, `text_field`, and `embedding_field`. After many edits to document
-text, run `scrydb optimize --db idx.db`.
+text, run `dowsedb optimize --db idx.db`.
 
 For high-throughput live writes:
 - Tantivy commits and reader reloads are deferred automatically until the next
@@ -71,7 +71,7 @@ For high-throughput live writes:
   commit with `with index.batch():`, or keep a reusable writer open across
   interleaved write/search loops with `with index.warm_writer():` (or
   `Index.open(..., warm_writer=True)`).
-- Pass `wal=True` (`--wal` / `SCRYDB_WAL=1`) to opt in to SQLite WAL +
+- Pass `wal=True` (`--wal` / `DOWSEDB_WAL=1`) to opt in to SQLite WAL +
   `synchronous=NORMAL`, and `lexical_threads=N` (`--lexical-threads`) to
   override Tantivy indexing threads.
 
@@ -132,7 +132,7 @@ each snapshot in a new directory. Open the new directory in each worker
 when you want it to see the latest changes.
 
 ```python
-from scrydb import Index, Snapshot
+from dowsedb import Index, Snapshot
 
 with Index.open("idx.db") as index:
     Snapshot.build(index, "snapshot-001")
@@ -147,12 +147,12 @@ for exact search.
 
 ### Optional libSQL / Turso backend
 
-Install `pip install "scrydb[libsql]"` to opt in to `libsql` for local files or
+Install `pip install "dowsedb[libsql]"` to opt in to `libsql` for local files or
 Turso embedded replicas (or pass an already-open DB-API connection via `conn=`):
 
 ```python
 import os
-from scrydb import Index
+from dowsedb import Index
 
 with Index.open(
     "local.db",
@@ -165,48 +165,48 @@ with Index.open(
 ```
 
 In the CLI, pass `--backend libsql` (with optional `--sync-url` / `--auth-token`
-or `SCRYDB_BACKEND` / `SCRYDB_SYNC_URL` / `SCRYDB_AUTH_TOKEN`).
+or `DOWSEDB_BACKEND` / `DOWSEDB_SYNC_URL` / `DOWSEDB_AUTH_TOKEN`).
 
 ## Installing
 
 ```bash
-pip install scrydb
+pip install dowsedb
 ```
 
 Or with [uv](https://docs.astral.sh/uv/) (faster, and manages the virtualenv for you):
 
 ```bash
-uv venv && uv pip install scrydb
+uv venv && uv pip install dowsedb
 # or, inside a uv-managed project:
-uv add scrydb
+uv add dowsedb
 ```
 
 ### Try the CLI without installing (uvx)
 
-[`uvx`](https://docs.astral.sh/uv/guides/tools/) runs the `scrydb` command-line
+[`uvx`](https://docs.astral.sh/uv/guides/tools/) runs the `dowsedb` command-line
 tool (`index`/`search`/`batch-search`/`auto` — see the [Docker](#docker)
 section below for the full reference) in a throwaway environment, no venv or
 persistent install needed:
 
 ```bash
-uvx scrydb index --documents corpus.jsonl --queries queries.jsonl --db idx.db
-uvx scrydb search "some query" --db idx.db --mode hybrid --rerank float
-uvx scrydb batch-search --db idx.db --mode hybrid --output run.trec
+uvx dowsedb index --documents corpus.jsonl --queries queries.jsonl --db idx.db
+uvx dowsedb search "some query" --db idx.db --mode hybrid --rerank float
+uvx dowsedb batch-search --db idx.db --mode hybrid --output run.trec
 ```
 
-Since scrydb has no compiled artifacts of its own, `uvx` just downloads the
+Since dowsedb has no compiled artifacts of its own, `uvx` just downloads the
 wheel and its dependencies into
 its cache — no build step at all.
 
 ## Docker
 
 No local Python install needed: the [`Dockerfile`](./Dockerfile) builds a
-Linux image with scrydb already installed, driven by a bundled `scrydb`
+Linux image with dowsedb already installed, driven by a bundled `dowsedb`
 CLI. Everything it reads and writes -- input JSONL, the SQLite index, TREC
 run files -- lives under `/data`, so bind-mount a host directory there.
 
 ```bash
-docker build -t scrydb .
+docker build -t dowsedb .
 ```
 
 Drop `documents.jsonl` (and, optionally, `queries.jsonl`) into `./data` and
@@ -216,7 +216,7 @@ run the image with no arguments: it indexes whatever's present into
 tells you what it's waiting for.
 
 ```bash
-docker run --rm -v "$PWD/data":/data scrydb
+docker run --rm -v "$PWD/data":/data dowsedb
 ```
 
 If `./data/index.db` already exists (say, you built it locally, or a
@@ -226,24 +226,24 @@ an existing index ad hoc instead of running a full batch, override the
 default command:
 
 ```bash
-docker run --rm -v "$PWD/data":/data scrydb search "some query" --mode hybrid --rerank float
+docker run --rm -v "$PWD/data":/data dowsedb search "some query" --mode hybrid --rerank float
 ```
 
-Every option is also settable as an `SCRYDB_*` environment variable (handy
+Every option is also settable as a `DOWSEDB_*` environment variable (handy
 for `docker run -e`), and the JSONL id-field names for documents/queries
 default to `docid`/`qid`-style overrides when they differ from `id`:
 
 ```bash
 docker run --rm -v "$PWD/data":/data \
-  -e SCRYDB_DOC_ID_FIELD=docid -e SCRYDB_QUERY_ID_FIELD=qid \
-  -e SCRYDB_MODEL=mixedbread-ai/mxbai-embed-large-v1 \
-  -e SCRYDB_MODE=hybrid -e SCRYDB_RERANK=float \
-  scrydb
+  -e DOWSEDB_DOC_ID_FIELD=docid -e DOWSEDB_QUERY_ID_FIELD=qid \
+  -e DOWSEDB_MODEL=mixedbread-ai/mxbai-embed-large-v1 \
+  -e DOWSEDB_MODE=hybrid -e DOWSEDB_RERANK=float \
+  dowsedb
 ```
 
-Run `docker run --rm scrydb --help` (or `... <subcommand> --help`) for the
+Run `docker run --rm dowsedb --help` (or `... <subcommand> --help`) for the
 full `index`/`search`/`batch-search`/`auto` reference, or see the
-module docstring in [`src/scrydb/cli.py`](./src/scrydb/cli.py).
+module docstring in [`src/dowsedb/cli.py`](./src/dowsedb/cli.py).
 
 Notes:
 
@@ -253,9 +253,9 @@ Notes:
   multi-gigabyte CUDA packages it can't use.
 - **Multi-platform**: build once for both Intel/AMD and Apple
   Silicon/ARM hosts (each running natively, no QEMU emulation) with
-  `docker buildx build --platform linux/amd64,linux/arm64 -t scrydb .`
-- **Plain Python access**: `docker run --rm -it -v "$PWD/data":/data --entrypoint python3 scrydb`
-  drops into an interpreter with `scrydb` importable.
+  `docker buildx build --platform linux/amd64,linux/arm64 -t dowsedb .`
+- **Plain Python access**: `docker run --rm -it -v "$PWD/data":/data --entrypoint python3 dowsedb`
+  drops into an interpreter with `dowsedb` importable.
 
 For embedded inputs, the CLI stores binary and int16 vectors by default.
 Pass `--no-store-int16` to `index` or `auto` to omit the int16 copy for
@@ -266,7 +266,7 @@ documents and stored queries. Add `--store-full`, `--store-int8`, or
 
 ```bash
 git clone <repo>
-cd scrydb
+cd dowsedb
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[all]"
 pytest
@@ -276,14 +276,14 @@ Or with uv:
 
 ```bash
 git clone <repo>
-cd scrydb
+cd dowsedb
 uv venv
 uv pip install -e ".[all]"
 uv run pytest
 ```
 
 `uv run` picks up `.venv` automatically, so there's no `source .venv/bin/activate`
-step — any command after it (`uv run pytest`, `uv run python -m scrydb.cli --help`,
+step — any command after it (`uv run pytest`, `uv run python -m dowsedb.cli --help`,
 `uv run python your_script.py`) runs inside the project's venv.
 
 ## Configuring local embedding inference
@@ -301,17 +301,19 @@ Changing input length or model numerics can change retrieval results.
 
 ## Optional extras
 
-- `pip install "scrydb[dense]"` / `uv pip install "scrydb[dense]"` — dense/hybrid search via `sentence-transformers`
-- `pip install "scrydb[eval]"` / `uv pip install "scrydb[eval]"` — `Run.to_dataframe()` via `pandas`
-- `pip install "scrydb[libsql]"` / `uv pip install "scrydb[libsql]"` — opt-in `libsql` backend for Turso embedded replicas
-- `pip install "scrydb[all]"` / `uv pip install "scrydb[all]"` — `dense` + `eval`
+- `pip install "dowsedb[dense]"` / `uv pip install "dowsedb[dense]"` — dense/hybrid search via `sentence-transformers`
+- `pip install "dowsedb[eval]"` / `uv pip install "dowsedb[eval]"` — `Run.to_dataframe()` via `pandas`
+- `pip install "dowsedb[libsql]"` / `uv pip install "dowsedb[libsql]"` — opt-in `libsql` backend for Turso embedded replicas
+- `pip install "dowsedb[all]"` / `uv pip install "dowsedb[all]"` — `dense` + `eval`
 
 
-## Citation
+## Attribution
 
-```
+`dowsedb` builds on the original API design and evaluation workflow introduced by Timo Breuer's [`scrydb`](https://github.com/breuert/scrydb) ([`scrydb-eval`](https://github.com/breuert/scrydb-eval/), [Hugging Face](https://huggingface.co/datasets/breuert/scrydb-eval)). If you reference the original paper:
+
+```bibtex
 @misc{scrydb2026,
-      title={SQLite is Enough. Lexical, Semantic, and Hybrid Search with scrydb}, 
+      title={SQLite is Enough. Lexical, Semantic, and Hybrid Search with scrydb},
       author={Timo Breuer},
       year={2026},
       eprint={2608.24060},

@@ -1,4 +1,4 @@
-"""scrydb — lexical (Tantivy/BM25), semantic (Numba), and hybrid (RRF) search over SQLite.
+"""dowsedb — lexical (Tantivy/BM25), semantic (Numba), and hybrid (RRF) search over SQLite.
 
 Public surface: ``Index.open()``, ``add_model()``, ``index_documents()``,
 ``index_queries()``, ``batch()``, ``warm_writer()``, ``flush()``, ``sync()``,

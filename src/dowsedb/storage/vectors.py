@@ -9,11 +9,11 @@ from ..vector.matrix import MATRIX_CLASSES
 
 
 def metadata(conn) -> None:
-    conn.execute("CREATE TABLE IF NOT EXISTS scry_vectors(name TEXT PRIMARY KEY, dim INTEGER NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS dowse_vectors(name TEXT PRIMARY KEY, dim INTEGER NOT NULL)")
 
 
 def vector_dimension(conn, table: str) -> "int | None":
-    row = conn.execute("SELECT dim FROM scry_vectors WHERE name=?", (table,)).fetchone()
+    row = conn.execute("SELECT dim FROM dowse_vectors WHERE name=?", (table,)).fetchone()
     return row[0] if row else None
 
 
@@ -93,7 +93,7 @@ def create(conn, table: str, precision: str, dim: int) -> None:
         f"CREATE TABLE {table}(rowid INTEGER PRIMARY KEY, embedding BLOB NOT NULL "
         f"CHECK(typeof(embedding)='blob' AND length(embedding)={size}))"
     )
-    conn.execute("INSERT INTO scry_vectors VALUES(?,?)", (table, dim))
+    conn.execute("INSERT INTO dowse_vectors VALUES(?,?)", (table, dim))
 
 
 def ensure_vector_table(conn, table: str, precision: str, dim: int) -> None:

@@ -1,4 +1,4 @@
-"""Publish a self-contained, read-only generation of a ScryDB index."""
+"""Publish a self-contained, read-only generation of a dowsedb index."""
 from __future__ import annotations
 
 import sqlite3
