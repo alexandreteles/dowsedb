@@ -6,7 +6,7 @@
 ``scrydb``'s purpose is making lexical, dense, and hybrid search possible with [SQLite](https://sqlite.org/). Hardware requirements are kept low and everything is self-contained in a single file, i.e., the raw documents, their embeddings, and the lexical index are stored in a single SQLite file.
 
 - Lexical search is made possible by the [FTS5 extension for SQLite](https://sqlite.org/fts5.html).
-- Semantic search can use binary Hamming distance or int4, int8, int16 (default high-precision storage), or float32 cosine similarity. Use `rerank=True` (defaults to `"int16"`, falling back to `"float"`) to score first-stage candidates with higher precision.
+- Semantic search can use binary Hamming distance or int4, int8, int16 (default high-precision storage), or float32 cosine similarity. Use `rerank=True` (shorthand for `"int16"`) to score first-stage candidates with higher precision.
 - Hybrid search relies on [Reciprocal Rank Fusion](https://dl.acm.org/doi/10.1145/1571941.1572114) to fuse lexical and semantic search results.
 
 The library is compatible with [Sentence Transformers](https://www.sbert.net/index.html). However, it is also possible to store precomputed embeddings for both queries and documents.
@@ -74,7 +74,7 @@ indexed text column (default 0.9). FTS5 fixes its BM25 constants at
 
 - `mode` — `"lexical"` (BM25 over FTS5), `"semantic"` (vector search), or `"hybrid"` (Reciprocal Rank Fusion of both).
 - `precision` — which vector representation `mode="semantic"`/the semantic side of `mode="hybrid"` ranks with: `"binary"` (default), `"int4"`, `"int8"`, `"int16"`, or `"float"`.
-- `rerank` — `False` (default), `True` (rerank with `"int16"`, falling back to `"float"` on float-only indexes), or an explicit precision (`"binary"`, `"int4"`, `"int8"`, `"int16"`, or `"float"`).
+- `rerank` — `False` (default), `True` (shorthand for `"int16"`), or an explicit precision (`"binary"`, `"int4"`, `"int8"`, `"int16"`, or `"float"`).
 
 ```python
 idx.search("some query", mode="lexical")                                         # BM25
@@ -90,20 +90,6 @@ idx.search("some query", mode="hybrid", rerank=True)                            
 If you already have a query vector, pass it to
 `idx.search("lung development", mode="hybrid", query_embedding=vector)`.
 Use the query encoder that matches the document vectors.
-
-If an older index or snapshot requires migration, convert it once.
-
-```python
-from scrydb import Index
-
-new_path = Index.migrate("old.db", "new.db")
-with Index.open(new_path) as index:
-    hits = index.search("lung development")
-```
-
-The source stays usable with the old release. You can omit the destination to
-write `old.migrated.db`. To convert a snapshot, pass its directory as the source
-and publish a new snapshot from the converted index.
 
 ### Read-only snapshots
 

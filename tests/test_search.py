@@ -3,7 +3,7 @@ import sqlite3
 import numpy as np
 import pytest
 
-from scrydb import Index, MigrationRequiredError
+from scrydb import Index
 
 
 DIM = 16
@@ -88,16 +88,6 @@ def test_rerank_depth_can_change_the_top_hit():
         options = dict(mode="semantic", top_k=1, rerank=True)
         assert idx.batch_search("q", rerank_depth=1, **options)["q"][0].id == "sign-match"
         assert idx.batch_search("q", rerank_depth=2, **options)["q"][0].id == "cosine-match"
-
-
-def test_legacy_rerank_aliases_match_new_names(index):
-    legacy = index.batch_search(mode="lexical", rerank="hamming")
-    modern = index.batch_search(mode="lexical", rerank="binary")
-    assert [r.id for r in legacy["q0"]] == [r.id for r in modern["q0"]]
-
-    legacy = index.batch_search(mode="lexical", rerank="cosine")
-    modern = index.batch_search(mode="lexical", rerank="float")
-    assert [r.id for r in legacy["q0"]] == [r.id for r in modern["q0"]]
 
 
 def test_hybrid_search_combines_lexical_and_semantic(index):
@@ -218,32 +208,6 @@ def test_snapshot_keeps_the_published_search_results(index, tmp_path):
         assert (tmp_path / "scores.run").read_bytes() == (tmp_path / "full.run").read_bytes()
         with pytest.raises(sqlite3.OperationalError):
             reader.update_metadata({"d0": {"reviewed": False}})
-
-
-def test_conversion_preserves_search_and_later_updates(tmp_path):
-    import gzip
-    from pathlib import Path
-
-    old = tmp_path / "old.db"
-    fixture = Path(__file__).with_name("data") / "legacy.db.gz"
-    old.write_bytes(gzip.decompress(fixture.read_bytes()))
-    with pytest.raises(MigrationRequiredError, match=r"Index\.migrate"):
-        Index.open(old)
-
-    target = Index.migrate(old)
-    options = dict(mode="semantic", precision="float", top_k=1)
-    with Index.open(target) as reader, Index.open(target) as writer:
-        assert [hits[0].id for hits in reader.batch_search(**options).values()] == ["a", "b"]
-        # rerank=True falls back to float on migrated float-only indexes.
-        assert reader.batch_search("q", mode="semantic", precision="binary", rerank=True, top_k=1)["q"][0].id == "a"
-        writer.index_documents(
-            [{"id": "a", "text": "revised", "emb": _vec(1)}, {"id": "c", "text": "gamma", "emb": _vec(0)}],
-            store_full_embeddings=True,
-            store_int16_embeddings=False,
-        )
-        assert reader.batch_search(**options)["q"][0].id == "c"
-        assert [h.id for h in reader.search("revised", mode="lexical")] == ["a"]
-    assert old.read_bytes() == gzip.decompress(fixture.read_bytes())
 
 
 def test_rerank_trec_scores_and_query_edge_cases(tmp_path):

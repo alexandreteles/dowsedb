@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import re
 import sqlite3
-import warnings
 
 from ..models import SearchResult
 from ..storage.sqlite import chunks
@@ -29,21 +28,6 @@ def as_or_query(text: str) -> str:
     if not extracted:
         return ""  # MATCH '' is itself a syntax error — caller must check
     return " OR ".join(quote_term(term) for term in extracted)
-
-
-def resolve_bm25_text_weight(weight, legacy_b, legacy_k1, *, stacklevel: int = 4) -> float:
-    if legacy_b is not None or legacy_k1 is not None:
-        warnings.warn(
-            "bm25_b and bm25_k1 are deprecated. FTS5 fixes b and k1. Use "
-            "bm25_text_weight for the indexed text column.",
-            DeprecationWarning,
-            stacklevel=stacklevel,
-        )
-    if legacy_k1 is None:
-        return 0.9 if weight is None else float(weight)
-    if weight is not None:
-        raise ValueError("Specify only one of bm25_text_weight and bm25_k1")
-    return float(legacy_k1)
 
 
 def lexical_rank(

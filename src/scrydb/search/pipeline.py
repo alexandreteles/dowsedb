@@ -8,10 +8,11 @@ from tqdm import tqdm
 from ..models import Run, SearchResult
 from ..storage.sqlite import documents_for_rowids, rowids_for_ids
 from ..vector.matrix import workspace
-from .lexical import lexical_rank, materialize_results, reciprocal_rank_fusion, resolve_bm25_text_weight
+from .lexical import lexical_rank, materialize_results, reciprocal_rank_fusion
 from .precision import (
     SCORE_FIELD,
     normalize_precision,
+    normalize_rerank,
     score_value,
     supplied_query_vectors,
     validate_nprobe,
@@ -22,7 +23,6 @@ from .queries import (
     resolve_query_blob,
     resolve_query_ids,
     resolve_query_vectors,
-    resolve_rerank,
     stream_candidate_scores,
 )
 
@@ -39,15 +39,13 @@ def search_one(
     candidate_limit: int = 50,
     rrf_k: int = 60,
     raw: bool = False,
-    bm25_b: "float | None" = None,
-    bm25_k1: "float | None" = None,
-    bm25_text_weight: "float | None" = None,
+    bm25_text_weight: float = 0.9,
     query_embedding=None,
     nprobe: "int | None" = None,
 ) -> "list[SearchResult]":
     """Execute a single interactive search query against *index*."""
-    text_weight = resolve_bm25_text_weight(bm25_text_weight, bm25_b, bm25_k1, stacklevel=5)
-    rerank_with = resolve_rerank(index.conn, rerank)
+    text_weight = float(bm25_text_weight)
+    rerank_with = normalize_rerank(rerank)
     nprobe = validate_nprobe(nprobe)
     vectors = supplied_query_vectors(query_embedding, mode, rerank_with)
 
@@ -100,15 +98,13 @@ def batch_search(
     candidate_limit: int = 50,
     rrf_k: int = 60,
     raw: bool = False,
-    bm25_b: "float | None" = None,
-    bm25_k1: "float | None" = None,
-    bm25_text_weight: "float | None" = None,
+    bm25_text_weight: float = 0.9,
     include_documents: bool = True,
     nprobe: "int | None" = None,
 ) -> Run:
     """Execute stored queries in batch against *index* and return a :class:`Run`."""
-    text_weight = resolve_bm25_text_weight(bm25_text_weight, bm25_b, bm25_k1, stacklevel=5)
-    rerank_with = resolve_rerank(index.conn, rerank)
+    text_weight = float(bm25_text_weight)
+    rerank_with = normalize_rerank(rerank)
     nprobe = validate_nprobe(nprobe)
     if mode not in ("lexical", "semantic", "hybrid"):
         raise ValueError(f"Unknown mode {mode!r}; expected 'lexical', 'semantic', or 'hybrid'.")

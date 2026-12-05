@@ -6,7 +6,9 @@ import sqlite3
 from contextlib import contextmanager
 from functools import wraps
 
-from . import migration, vectors
+from . import vectors
+
+SNAPSHOT_ID = 0x53435253  # SCRS
 
 
 def chunks(values, size: int = 900):
@@ -76,7 +78,7 @@ def table_exists(conn: sqlite3.Connection, name: str) -> bool:
 
 def is_snapshot(conn: sqlite3.Connection) -> bool:
     application_id, = conn.execute("PRAGMA application_id").fetchone()
-    return application_id == migration.SNAPSHOT_ID
+    return application_id == SNAPSHOT_ID
 
 
 def create_tables(conn: sqlite3.Connection) -> None:
@@ -95,10 +97,10 @@ def create_tables(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE TABLE IF NOT EXISTS queries "
-        "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL)"
+        "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
+        "text_field TEXT NOT NULL DEFAULT 'text')"
     )
     vectors.metadata(conn)
-    migration.mark(conn)
     conn.commit()
 
 
@@ -129,32 +131,20 @@ def documents_for_rowids(conn: sqlite3.Connection, rowids, include_documents: bo
     return result
 
 
-def has_query_text_field(conn: sqlite3.Connection) -> bool:
-    return any(row[1] == "text_field" for row in conn.execute("PRAGMA table_info(queries)"))
-
-
 def store_query_text_field(conn: sqlite3.Connection, field: str, ids) -> None:
-    if not has_query_text_field(conn):
-        if field == "text":
-            return
-        conn.execute("ALTER TABLE queries ADD COLUMN text_field TEXT NOT NULL DEFAULT 'text'")
     conn.executemany("UPDATE queries SET text_field=? WHERE id=?", ((field, query_id) for query_id in ids))
 
 
 def stored_query_texts(
     conn: sqlite3.Connection,
     query_ids: "list[str]",
-    has_field_column: bool,
     decode_payload,
 ) -> "dict[str, str | None]":
-    # Old database files have only id and payload. Reading them never needs
-    # a schema write. Custom field names can differ between query rows.
-    column = "text_field" if has_field_column else "'text'"
     texts: dict[str, "str | None"] = {}
     for group in chunks(query_ids):
         placeholders = ",".join("?" for _ in group)
         rows = conn.execute(
-            f"SELECT id, payload, {column} FROM queries WHERE id IN ({placeholders})", group
+            f"SELECT id, payload, text_field FROM queries WHERE id IN ({placeholders})", group
         )
         for query_id, payload, field in rows:
             value = decode_payload(payload).get(field)

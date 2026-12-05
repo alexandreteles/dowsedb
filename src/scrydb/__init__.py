@@ -3,9 +3,8 @@
 from .core import Index
 from .models import Run, SearchResult, SentenceEmbedding
 from .snapshot import Snapshot
-from .storage.migration import MigrationRequiredError
 
-__all__ = ["Index", "Run", "SearchResult", "SentenceEmbedding", "Snapshot", "MigrationRequiredError"]
+__all__ = ["Index", "Run", "SearchResult", "SentenceEmbedding", "Snapshot"]
 
 try:
     from importlib.metadata import version as _version

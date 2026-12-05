@@ -22,10 +22,8 @@ Public surface
 "hybrid"), ``precision`` ("binary", "int4", "int8", "int16", or "float" --
 which vector representation ``mode="semantic"``/the semantic side of
 ``mode="hybrid"`` ranks with), and ``rerank`` (``False``, ``"binary"``,
-``"int4"``, ``"int8"``, ``"int16"``, ``"float"``, or ``True`` which defaults
-to ``"int16"`` and falls back to ``"float"`` on float-only indexes; the legacy
-``"hamming"``/``"cosine"`` spellings are accepted as aliases for
-``"binary"``/``"float"``), which together select any standard strategy, e.g.:
+``"int4"``, ``"int8"``, ``"int16"``, ``"float"``, or ``True`` as a shorthand
+for ``"int16"``), which together select any standard strategy, e.g.:
 
     BM25                              mode="lexical",  rerank=False
     BM25 >> Binary/Hamming            mode="lexical",  rerank="binary"
@@ -52,14 +50,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import warnings
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from .models import Run, SearchResult, SentenceEmbedding
 from .search import lexical as lexical_search
 from .search import pipeline as search_pipeline
-from .storage import indexing, migration
+from .storage import indexing
 from .storage import sqlite as sqlite_store
 from .storage import vectors as vector_storage
 from .storage.tables import EmbeddingTable, PayloadTable, rows_from
@@ -71,8 +68,8 @@ class Index:
     """A document + query store supporting lexical (FTS5/BM25) and, once a
     model is attached, dense/hybrid search.
 
-    Dense search supports binary Hamming distance, int8 cosine similarity,
-    and float cosine similarity.
+    Dense search supports binary Hamming distance and int4, int8, int16,
+    and float32 cosine similarity.
 
     Open with :meth:`Index.open`; it doubles as a context manager::
 
@@ -84,46 +81,33 @@ class Index:
 
     _decode_payload = staticmethod(sqlite_store.json_decoder())
 
-    def __init__(self, db_path: "str | Path" = "idx.db", vec_ext_path: "str | None" = "auto"):
+    def __init__(self, db_path: "str | Path" = "idx.db"):
         self.db_path = db_path
         self.conn = sqlite3.connect(db_path)
         try:
-            self._configure(vec_ext_path)
+            self._configure()
             sqlite_store.create_tables(self.conn)
         except BaseException:
             self.conn.close()
             raise
 
-    def _configure(self, vec_ext_path) -> None:
+    def _configure(self) -> None:
         self._model: "SentenceEmbedding | None" = None
         self._committed_read = False
         self._live_cache = vector_storage.LiveCache()
-        if vec_ext_path not in ("auto", None):
-            warnings.warn(
-                "External SQLite vector extensions are no longer used; vec_ext_path is ignored.",
-                DeprecationWarning,
-                stacklevel=3,
-            )
-        migration.check(self.conn, self.db_path)
 
     @classmethod
     def open(
         cls,
         db_path: "str | Path" = "idx.db",
-        vec_ext_path: "str | None" = "auto",
         *,
         fast_json: bool = True,
     ) -> "Index":
-        """Open or create an index. Use fast_json=False for the standard JSON decoder.
-
-        Convert older index files and snapshots with Index.migrate().
-        """
-        index = cls(db_path=db_path, vec_ext_path=vec_ext_path)
+        """Open or create an index. Use fast_json=False for the standard JSON decoder."""
+        index = cls(db_path=db_path)
         if not fast_json:
             index._decode_payload = json.loads
         return index
-
-    migrate = staticmethod(migration.migrate)
 
     def __enter__(self) -> "Index":
         return self
@@ -337,10 +321,8 @@ class Index:
         candidate_limit: int = 50,
         rrf_k: int = 60,
         raw: bool = False,
-        bm25_b: "float | None" = None,
-        bm25_k1: "float | None" = None,
         *,
-        bm25_text_weight: "float | None" = None,
+        bm25_text_weight: float = 0.9,
         query_embedding=None,
         nprobe: "int | None" = None,
     ) -> "list[SearchResult]":
@@ -356,8 +338,6 @@ class Index:
             candidate_limit=candidate_limit,
             rrf_k=rrf_k,
             raw=raw,
-            bm25_b=bm25_b,
-            bm25_k1=bm25_k1,
             bm25_text_weight=bm25_text_weight,
             query_embedding=query_embedding,
             nprobe=nprobe,
@@ -375,10 +355,8 @@ class Index:
         candidate_limit: int = 50,
         rrf_k: int = 60,
         raw: bool = False,
-        bm25_b: "float | None" = None,
-        bm25_k1: "float | None" = None,
         *,
-        bm25_text_weight: "float | None" = None,
+        bm25_text_weight: float = 0.9,
         include_documents: bool = True,
         nprobe: "int | None" = None,
     ) -> Run:
@@ -394,8 +372,6 @@ class Index:
             candidate_limit=candidate_limit,
             rrf_k=rrf_k,
             raw=raw,
-            bm25_b=bm25_b,
-            bm25_k1=bm25_k1,
             bm25_text_weight=bm25_text_weight,
             include_documents=include_documents,
             nprobe=nprobe,

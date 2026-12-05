@@ -1,1 +1,1 @@
-"""SQLite schema, table views, vector storage, batch indexing, and migrations."""
+"""SQLite schema, table views, vector storage, and batch indexing."""

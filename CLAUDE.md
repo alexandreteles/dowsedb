@@ -25,13 +25,13 @@ Releases are tag-driven (`v*` → PyPI via trusted publishing); the workflow har
 
 ## Architecture
 
-Core packages and modules: `src/scrydb/core.py` (`Index` public facade), `src/scrydb/models.py` (`SearchResult`, `Run`, `SentenceEmbedding`), `src/scrydb/snapshot.py` (`Snapshot` read-only mapped generations), `src/scrydb/storage/` (`sqlite.py`, `tables.py`, `vectors.py`, `indexing.py`, `migration.py`), `src/scrydb/search/` (`precision.py`, `lexical.py`, `queries.py`, `pipeline.py`), `src/scrydb/vector/` (`parallel.py`, `kernels.py`, `int4.py`, `packed.py`, `hamming.py`, `ivf.py`, `ivf_build.py`, `ivf_search.py`, `matrix.py`), `src/scrydb/cli.py` (thin argparse wrapper), and `src/scrydb/__init__.py` (re-exports `Index`, `Run`, `SearchResult`, `SentenceEmbedding`, `Snapshot`, `MigrationRequiredError`).
+Core packages and modules: `src/scrydb/core.py` (`Index` public facade), `src/scrydb/models.py` (`SearchResult`, `Run`, `SentenceEmbedding`), `src/scrydb/snapshot.py` (`Snapshot` read-only mapped generations), `src/scrydb/storage/` (`sqlite.py`, `tables.py`, `vectors.py`, `indexing.py`), `src/scrydb/search/` (`precision.py`, `lexical.py`, `queries.py`, `pipeline.py`), `src/scrydb/vector/` (`parallel.py`, `kernels.py`, `int4.py`, `packed.py`, `hamming.py`, `ivf.py`, `ivf_build.py`, `ivf_search.py`, `matrix.py`), `src/scrydb/cli.py` (thin argparse wrapper), and `src/scrydb/__init__.py` (re-exports `Index`, `Run`, `SearchResult`, `SentenceEmbedding`, `Snapshot`).
 
 ### The precision abstraction
 
 Each stored precision has a score field: `hamming_distance` (`binary`), `int4_similarity` (`int4`), `int8_similarity` (`int8`), or `cosine_similarity` (`int16` and `float`). By default, `index_documents()`/`index_queries()` store `binary` and `int16` (`store_int16_embeddings=True`, `store_full_embeddings=False`); `document_embeddings`/`query_embeddings` map to `int16` while `_float`/`_int16`/`_int8`/`_int4`/`_binary` select specific precisions.
 
-`precision=`/`rerank=` both normalize through `normalize_precision`/`resolve_rerank`, which accept the v0.1.x aliases `"hamming"`→`binary` and `"cosine"`→`float`; `rerank=True` selects `"int16"` (falling back to `"float"` on float-only indexes). Tests pin these aliases — don't drop them.
+`precision=`/`rerank=` normalize through `normalize_precision`/`normalize_rerank`; `rerank=True` is shorthand for `"int16"`.
 
 ### Schema
 
@@ -55,7 +55,7 @@ Invariants worth preserving:
 
 ### Extension loading
 
-Dense search uses SQLite tables and Numba; IVF snapshot clustering lazily uses `faiss-cpu`'s spherical e-means, and no loadable SQLite extension is required. `Index.open(..., vec_ext_path=None)` remains accepted for backward compatibility.
+Dense search uses SQLite tables and Numba; IVF snapshot clustering lazily uses `faiss-cpu`'s spherical e-means, and no loadable SQLite extension is required.
 
 ### Model plug-in point
 
