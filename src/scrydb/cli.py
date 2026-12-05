@@ -14,6 +14,7 @@ run -e`` is the natural way to configure a container.
 Subcommands
 -----------
     scrydb index          -- index documents and/or queries into a database
+    scrydb optimize        -- merge full-text index segments after bulk edits
     scrydb search          -- run one ad-hoc query, print JSON results
     scrydb batch-search    -- run every stored query, write a TREC run file
     scrydb auto             -- environment-driven pipeline: index whatever
@@ -36,6 +37,13 @@ from .core import Index, SearchResult, SentenceEmbedding
 def _env(name: str, default: "str | None" = None) -> "str | None":
     value = os.environ.get(name)
     return value if value else default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = _env(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in ("0", "false", "no", "off")
 
 
 def _rerank_type(value: str):
@@ -95,6 +103,12 @@ def cmd_index(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_optimize(args: argparse.Namespace) -> int:
+    with Index.open(args.db, vec_ext_path=None) as index:
+        index.optimize_fts()
+    return 0
+
+
 def _search_options(args: argparse.Namespace) -> dict:
     return dict(
         mode=args.mode, top_k=args.top_k, rerank=args.rerank, precision=args.precision,
@@ -124,7 +138,7 @@ def _run_batch_search(index: Index, args: argparse.Namespace):
         f"(mode={args.mode!r}, precision={args.precision!r}, rerank={args.rerank!r})",
         file=sys.stderr,
     )
-    run = index.batch_search(**_search_options(args))
+    run = index.batch_search(**_search_options(args), include_documents=not args.scores_only)
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     run.write_trec(out, tag=args.tag)
@@ -204,24 +218,30 @@ def _add_field_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--store-full", action=argparse.BooleanOptionalAction,
-        default=_env("SCRYDB_STORE_FULL", "true").lower() not in ("0", "false", "no", "off"),
+        default=_env_bool("SCRYDB_STORE_FULL", True),
         help="Store float vectors (default enabled). Use --no-store-full to omit them "
              "(env: SCRYDB_STORE_FULL).",
     )
     parser.add_argument(
-        "--store-int8", action="store_true", default=_env("SCRYDB_STORE_INT8", "") not in ("", "0", "false", "False"),
+        "--store-int8", action="store_true", default=_env_bool("SCRYDB_STORE_INT8", False),
         help="Also store int8-quantized embeddings, in addition to the always-stored binary "
              "embeddings and (by default) full-precision embeddings (env: SCRYDB_STORE_INT8)",
     )
 
 
+def _add_scores_only(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--scores-only", action=argparse.BooleanOptionalAction,
+                        default=_env_bool("SCRYDB_SCORES_ONLY", True),
+                        help="Skip loading document payloads for TREC export (default enabled, env: SCRYDB_SCORES_ONLY)")
+
+
 def _add_search_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--rerank-depth", type=int, default=int(_env("SCRYDB_RERANK_DEPTH", "200")),
-                        help="First-stage candidates available for reranking")
+                        help="First-stage candidates available for reranking (env: SCRYDB_RERANK_DEPTH)")
     parser.add_argument("--candidate-limit", type=int, default=int(_env("SCRYDB_CANDIDATE_LIMIT", "50")),
-                        help="Results per branch for hybrid fusion")
+                        help="Results per branch for hybrid fusion (env: SCRYDB_CANDIDATE_LIMIT)")
     parser.add_argument("--rrf-k", type=int, default=int(_env("SCRYDB_RRF_K", "60")),
-                        help="Reciprocal-rank fusion smoothing constant")
+                        help="Reciprocal-rank fusion smoothing constant (env: SCRYDB_RRF_K)")
     parser.add_argument(
         "--mode", choices=["lexical", "semantic", "hybrid"], default=_env("SCRYDB_MODE", "lexical"),
         help="env: SCRYDB_MODE (default: %(default)s)",
@@ -255,6 +275,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_index.add_argument("--queries", default=_env("SCRYDB_QUERIES"), help="JSONL path (env: SCRYDB_QUERIES)")
     p_index.set_defaults(func=cmd_index)
 
+    p_optimize = sub.add_parser("optimize", help="Merge full-text index segments after bulk edits")
+    _add_db_arg(p_optimize)
+    p_optimize.set_defaults(func=cmd_optimize)
+
     p_search = sub.add_parser("search", help="Run one ad-hoc query, print JSON results")
     _add_db_arg(p_search)
     _add_model_arg(p_search)
@@ -265,6 +289,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch = sub.add_parser("batch-search", help="Run every stored query, write a TREC run file")
     _add_db_arg(p_batch)
     _add_model_arg(p_batch)
+    _add_scores_only(p_batch)
     _add_search_args(p_batch)
     p_batch.add_argument("--output", default=_env("SCRYDB_OUTPUT", "run.trec"), help="env: SCRYDB_OUTPUT")
     p_batch.add_argument("--tag", default=_env("SCRYDB_TAG", "scrydb"), help="env: SCRYDB_TAG")
@@ -278,6 +303,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_db_arg(p_auto)
     _add_model_arg(p_auto)
     _add_field_args(p_auto)
+    _add_scores_only(p_auto)
     _add_search_args(p_auto)
     p_auto.add_argument(
         "--documents", default=_env("SCRYDB_DOCUMENTS", "documents.jsonl"), help="env: SCRYDB_DOCUMENTS"

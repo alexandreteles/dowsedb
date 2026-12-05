@@ -1,8 +1,9 @@
 """scrydb — lexical, semantic, and hybrid search built on SQLite."""
 
 from .core import Index, Run, SearchResult, SentenceEmbedding
+from .snapshot import Snapshot
 
-__all__ = ["Index", "Run", "SearchResult", "SentenceEmbedding"]
+__all__ = ["Index", "Run", "SearchResult", "SentenceEmbedding", "Snapshot"]
 
 try:
     from importlib.metadata import version as _version

@@ -56,6 +56,14 @@ idx.batch_search(mode="semantic", precision="binary", rerank="float").write_trec
 idx.batch_search(mode="hybrid").write_trec("./path/to/hybrid/run")
 ```
 
+Pass `include_documents=False` to `batch_search()` when you only need IDs and
+scores for a TREC run.
+
+Use `idx.update_metadata({"d1": {"reviewed": True}})` to update document
+metadata. If you used custom field names for indexing, pass the same
+`id_field`, `text_field`, and `embedding_field`. After many edits to document
+text, run `scrydb optimize --db idx.db`.
+
 For lexical and hybrid search, `bm25_text_weight` sets the FTS5 weight of the
 indexed text column (default 0.9). FTS5 fixes its BM25 constants at
 `k1=1.2` and `b=0.75`.
@@ -75,6 +83,26 @@ idx.search("some query", mode="semantic", precision="binary")                   
 idx.search("some query", mode="semantic", precision="int8")                      # Int8/Cosine
 idx.search("some query", mode="semantic", precision="binary", rerank="float")    # Binary >> Float/Cosine
 idx.search("some query", mode="hybrid", rerank=True)                             # Hybrid/RRF
+```
+
+If you already have a query vector, pass it to
+`idx.search("lung development", mode="hybrid", query_embedding=vector)`.
+Use the query encoder that matches the document vectors.
+
+### Read-only snapshots
+
+Workers can search one snapshot while you update the live index. Build
+each snapshot in a new directory. Open the new directory in each worker
+when you want it to see the latest changes.
+
+```python
+from scrydb import Index, Snapshot
+
+with Index.open("idx.db") as index:
+    Snapshot.build(index, "snapshot-001")
+
+with Snapshot.open("snapshot-001") as reader:
+    hits = reader.search("lung development")
 ```
 
 ## Installing

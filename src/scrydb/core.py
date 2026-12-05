@@ -43,7 +43,7 @@ loaded from the ``sqlite-vec`` PyPI package -- a pure pip dependency with
 prebuilt wheels for Linux/macOS/Windows, so no C compiler is required at
 install time.
 
-Requires: numpy, tqdm, sqlite-vec, pandas (for ``to_dataframe``),
+Requires: numpy, tqdm, sqlite-vec, msgspec (on CPython), pandas (for ``to_dataframe``),
 sentence-transformers (only exercised when a model is attached or
 precomputed embeddings are indexed/searched).
 """
@@ -56,7 +56,9 @@ import re
 import sqlite3
 import warnings
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
 from itertools import islice, repeat
+from math import isfinite
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -122,6 +124,40 @@ _SCORE_FIELD = {
 _NUMPY_DTYPE = {"binary": np.uint8, "int8": np.int8, "float": np.float32}
 
 
+def _chunks(values, size=900):
+    # Older SQLite builds allow at most 999 bound variables in a statement.
+    for start in range(0, len(values), size):
+        yield values[start:start + size]
+
+
+@contextmanager
+def _savepoint(conn):
+    conn.execute("SAVEPOINT scry_edit")
+    try:
+        yield
+    except BaseException:
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK TO scry_edit")
+                conn.execute("RELEASE scry_edit")
+            except sqlite3.OperationalError:
+                pass
+        raise
+    else:
+        conn.execute("RELEASE scry_edit")
+
+
+def _supplied_vectors(value, mode, rerank):
+    if value is None:
+        return None
+    if mode == "lexical" and not rerank:
+        raise ValueError("query_embedding requires semantic search, hybrid search, or reranking")
+    vector = np.asarray(value, dtype=np.float32)
+    if vector.ndim != 1 or not vector.size or not np.isfinite(vector).all():
+        raise ValueError("query_embedding must be a nonempty, finite, one-dimensional vector")
+    return {"float": vector.tobytes()}
+
+
 def _normalize_precision(value: str) -> str:
     value = _PRECISION_ALIASES.get(value, value)
     if value not in _PRECISIONS:
@@ -136,6 +172,10 @@ def _score_from_distance(precision: str, distance: float):
     if precision == "binary":
         return int(round(distance))
     return 1.0 - distance  # cosine distance -> cosine similarity
+
+
+def _valid_distance(precision: str, distance) -> bool:
+    return distance is not None and (precision == "binary" or isfinite(distance))
 
 
 # ===========================================================================
@@ -199,6 +239,9 @@ class SearchResult(Mapping):
     def __iter__(self) -> Iterator[str]:
         return iter(self._data)
 
+    def __reversed__(self) -> Iterator[str]:
+        return reversed(self._data)
+
     def __len__(self) -> int:
         return len(self._data)
 
@@ -214,25 +257,16 @@ class Run(dict):
     separate free function that has to guess their shape.
     """
 
-    # Recognized score fields, in priority order, and whether a *lower*
-    # value means *better* (so it must be negated to become higher-is-better
-    # for the TREC SCORE column). Rerank fields (cosine_similarity,
-    # int8_similarity, hamming_distance) must outrank the plain lexical
-    # "score": _rerank_vec() merges a reranked result's fields on top of its
-    # base-stage fields (``{**base_extra, "hamming_distance": dist}``), so a
-    # BM25 → rerank result still carries its original lexical "score"
-    # alongside the new rerank field. Most eval tools (trec_eval,
-    # pytrec_eval, ir_measures, ...) rank purely by the written SCORE column
-    # and ignore row/rank order, so picking the stale "score" here would
-    # silently drop the rerank stage from evaluation while still *looking*
-    # reranked in the RANK column.
-    _SCORE_FIELDS = (
-        ("rrf_score", False),
-        ("cosine_similarity", False),
-        ("int8_similarity", False),
-        ("hamming_distance", True),
-        ("score", False),
-    )
+    # Recognized score fields and whether lower-is-better (must be negated
+    # for the TREC SCORE column). Hybrid fusion always ranks by rrf_score;
+    # otherwise the most recently added stage score wins (preserving rerank
+    # order in any direction, e.g. float -> binary as well as binary -> float).
+    _SCORE_NEGATE = {
+        "cosine_similarity": False,
+        "int8_similarity": False,
+        "hamming_distance": True,
+        "score": False,
+    }
 
     def write_trec(
         self,
@@ -265,10 +299,13 @@ class Run(dict):
 
     @classmethod
     def _score(cls, result: SearchResult, fallback_rank: int, fallback_size: int) -> float:
-        for field, negate in cls._SCORE_FIELDS:
-            value = result.get(field)
-            if value is not None:
-                return -value if negate else value
+        rrf = result.get("rrf_score")
+        if rrf is not None:
+            return rrf
+        for field in reversed(tuple(result)):
+            negate = cls._SCORE_NEGATE.get(field)
+            if negate is not None and result[field] is not None:
+                return -result[field] if negate else result[field]
         # No recognized score field — synthesize one that preserves the
         # existing (best-first) ordering.
         return float(fallback_size - fallback_rank + 1)
@@ -340,10 +377,30 @@ class SentenceEmbedding:
 # Read-only mapping views over the `documents` / `queries` tables
 # ===========================================================================
 
+def _json_decoder():
+    try:
+        import msgspec
+    except ImportError:
+        return json.loads
+
+    def loads(payload):
+        if not isinstance(payload, str):
+            # json.loads detects the encoding of BLOBs and checks custom text factory types.
+            return json.loads(payload)
+        try:
+            return msgspec.json.decode(payload)
+        except (msgspec.DecodeError, UnicodeError, RecursionError):
+            # Preserve Python JSON extensions, accepted encodings, and parse errors.
+            return json.loads(payload)
+
+    return loads
+
+
 class _PayloadTable(Mapping):
     """Read-only ``{id: payload_dict}`` view over a ``(id, payload)`` table."""
 
-    def __init__(self, conn: sqlite3.Connection, table: str):
+    def __init__(self, conn: sqlite3.Connection, table: str, decode):
+        self._decode = decode
         self._conn = conn
         self._table = table
 
@@ -354,7 +411,7 @@ class _PayloadTable(Mapping):
         row = cur.fetchone()
         if row is None:
             raise KeyError(item_id)
-        return json.loads(row[0])
+        return self._decode(row[0])
 
     def __iter__(self) -> Iterator[str]:
         cur = self._conn.execute(f"SELECT id FROM {self._table}")
@@ -437,7 +494,7 @@ class _EmbeddingTable(Mapping):
 # so the caller never has to name a storage format.
 # ===========================================================================
 
-def _rows_from(source: "str | Path | Iterable[dict]") -> Iterator[dict]:
+def _rows_from(source: "str | Path | Iterable[dict]", decode) -> Iterator[dict]:
     """Yield dict rows from *source*.
 
     *source* may be a path to a UTF-8 JSONL file, or any iterable of
@@ -449,7 +506,7 @@ def _rows_from(source: "str | Path | Iterable[dict]") -> Iterator[dict]:
     """
     if isinstance(source, (str, Path)):
         with Path(source).open(encoding="utf-8") as lines:
-            yield from (json.loads(line) for line in lines if line.strip())
+            yield from (decode(line) for line in lines if line.strip())
         return
     if hasattr(source, "columns") and callable(getattr(source, "itertuples", None)):
         columns = list(source.columns)
@@ -485,6 +542,9 @@ def _index_records(rows, id_field, text_field, embedding_field, is_query):
 # Index
 # ===========================================================================
 
+_SNAPSHOT_ID = 0x53435253  # SQLite application_id for a published ScryDB snapshot (SCRS).
+
+
 class Index:
     """A document + query store supporting lexical (FTS5/BM25) and, once a
     model is attached, dense/hybrid search.
@@ -503,21 +563,31 @@ class Index:
             results = index.search("...", mode="hybrid", rerank=True)
     """
 
+    _decode_payload = staticmethod(_json_decoder())
+
     def __init__(self, db_path: "str | Path" = "idx.db", vec_ext_path: "str | None" = "auto"):
         self.db_path = db_path
         self.conn = sqlite3.connect(db_path)
-        self._model: "SentenceEmbedding | None" = None
+        try:
+            self._configure(vec_ext_path)
+            self._create_tables()
+        except BaseException:
+            self.conn.close()
+            raise
 
+    def _configure(self, vec_ext_path):
+        self._model: "SentenceEmbedding | None" = None
+        self._vec_ext_path = vec_ext_path
         if vec_ext_path is not None:
             self._load_vec_extension(vec_ext_path)
 
-        self._create_tables()
-
     @classmethod
-    def open(cls, db_path: "str | Path" = "idx.db", vec_ext_path: "str | None" = "auto") -> "Index":
+    def open(cls, db_path: "str | Path" = "idx.db", vec_ext_path: "str | None" = "auto", *, fast_json=True) -> "Index":
         """Open (creating if needed) an index at *db_path*. Mirrors
         ``sqlite3.connect``/``pathlib.Path.open``: the one obvious entry
         point.
+
+        Set *fast_json* to False to use the standard JSON decoder for this reader.
 
         *vec_ext_path* controls the ``sqlite-vec`` extension used for
         binary/int8/float vector search:
@@ -531,7 +601,10 @@ class Index:
         - ``None`` -- skip loading it; semantic/hybrid search and rerank
           are unavailable, but lexical (BM25) search still works.
         """
-        return cls(db_path=db_path, vec_ext_path=vec_ext_path)
+        index = cls(db_path=db_path, vec_ext_path=vec_ext_path)
+        if not fast_json:
+            index._decode_payload = json.loads
+        return index
 
     def __enter__(self) -> "Index":
         return self
@@ -556,12 +629,12 @@ class Index:
     @property
     def documents(self) -> _PayloadTable:
         """Read-only mapping ``{doc_id: document_dict}``."""
-        return _PayloadTable(self.conn, "documents")
+        return _PayloadTable(self.conn, "documents", self._decode_payload)
 
     @property
     def queries(self) -> _PayloadTable:
         """Read-only mapping ``{query_id: query_dict}``."""
-        return _PayloadTable(self.conn, "queries")
+        return _PayloadTable(self.conn, "queries", self._decode_payload)
 
     @property
     def document_embeddings(self) -> _EmbeddingTable:
@@ -635,7 +708,7 @@ class Index:
         replacement are removed. Each batch commits atomically.
         """
         self._index_rows(
-            _rows_from(source),
+            _rows_from(source, self._decode_payload),
             table="documents",
             id_field=id_field,
             text_field=text_field,
@@ -666,7 +739,7 @@ class Index:
         happens automatically whenever rows carry ``embedding_field``.
         """
         self._index_rows(
-            _rows_from(source),
+            _rows_from(source, self._decode_payload),
             table="queries",
             id_field=id_field,
             text_field=text_field,
@@ -676,6 +749,30 @@ class Index:
             store_full_embeddings=store_full_embeddings,
             store_int8_embeddings=store_int8_embeddings,
         )
+
+    def optimize_fts(self) -> None:
+        """Merge FTS5 index segments after bulk edits. Run on a writable index."""
+        with _savepoint(self.conn):
+            self.conn.execute("INSERT INTO documents_fts(documents_fts) VALUES ('optimize')")
+
+    def update_metadata(self, updates: Mapping, *, id_field="id", text_field="text", embedding_field="emb") -> None:
+        """Patch top-level document fields in one transaction, preserving indexed text and vectors.
+
+        Map each existing document ID to its metadata changes. Supply the same field
+        names used for indexing. A missing document or invalid patch rolls back the batch.
+        """
+        protected = {id_field, text_field, embedding_field}
+        with _savepoint(self.conn):
+            for doc_id, patch in updates.items():
+                if not isinstance(patch, Mapping) or protected.intersection(patch):
+                    raise ValueError("A metadata patch must be a mapping of non-indexed fields")
+                doc_id = str(doc_id)
+                payload = self.documents[doc_id]
+                if id_field not in payload or str(payload[id_field]) != doc_id or text_field not in payload:
+                    raise ValueError("Supply the ID and text fields used to index this document")
+                payload.update(patch)
+                self.conn.execute("UPDATE documents SET payload=? WHERE id=?",
+                                  (json.dumps(payload, ensure_ascii=False), doc_id))
 
     def _index_rows(
         self,
@@ -751,6 +848,7 @@ class Index:
         bm25_k1: "float | None" = None,
         *,
         bm25_text_weight: "float | None" = None,
+        query_embedding=None,
     ) -> list[SearchResult]:
         """Run one query, return a ranked list of :class:`SearchResult`.
 
@@ -779,6 +877,10 @@ class Index:
             ``precision="binary", rerank="float"`` for Binary >>
             Float/Cosine). With ``mode="hybrid"``, *rerank* applies to the
             semantic side before fusion.
+        query_embedding:
+            Optional float vector from the document encoder's retrieval space.
+            It supplies both dense stages and takes precedence over the attached model.
+            For a vector-only semantic search, pass an empty string as the query.
         raw:
             ``mode="lexical"`` only. If ``True``, *query* is passed to
             FTS5's ``MATCH`` unmodified (advanced syntax the caller wrote
@@ -792,14 +894,16 @@ class Index:
         """
         text_weight = self._bm25_text_weight(bm25_text_weight, bm25_b, bm25_k1)
         rerank_with = self._normalize_rerank(rerank)
+        vectors = _supplied_vectors(query_embedding, mode, rerank_with)
         if mode == "lexical":
             base_limit = rerank_depth if rerank_with else top_k
             ranked = self._lexical_rank(query, limit=base_limit, text_weight=text_weight, raw=raw)
             if rerank_with:
-                ranked = self._rerank_vec(ranked, rerank_with, limit=top_k, query_text=query)
+                ranked = self._rerank_vec(ranked, rerank_with, limit=top_k, query_text=query, vectors=vectors)
         elif mode == "semantic":
             ranked = self._semantic_rank(
                 query_text=query,
+                vectors=vectors,
                 limit=top_k,
                 precision=_normalize_precision(precision),
                 rerank=rerank_with,
@@ -809,6 +913,7 @@ class Index:
             lexical = self._lexical_rank(query, limit=candidate_limit, text_weight=text_weight)
             semantic = self._semantic_rank(
                 query_text=query,
+                vectors=vectors,
                 limit=candidate_limit,
                 precision=_normalize_precision(precision),
                 rerank=rerank_with,
@@ -836,6 +941,7 @@ class Index:
         bm25_k1: "float | None" = None,
         *,
         bm25_text_weight: "float | None" = None,
+        include_documents: bool = True,
     ) -> Run:
         """Run many stored queries, return a :class:`Run`.
 
@@ -845,6 +951,8 @@ class Index:
 
         Parameters
         ----------
+        include_documents:
+            Set to False to return IDs, scores and ranks for evaluation without loading document payloads.
         queries:
             ``None`` (default) evaluates every query in :attr:`queries` —
             the common case for producing a TREC run. Otherwise a single
@@ -857,13 +965,15 @@ class Index:
         """
         text_weight = self._bm25_text_weight(bm25_text_weight, bm25_b, bm25_k1)
         rerank_with = self._normalize_rerank(rerank)
-        precision_n = _normalize_precision(precision)
+        if mode not in ("lexical", "semantic", "hybrid"):
+            raise ValueError(f"Unknown mode {mode!r}; expected 'lexical', 'semantic', or 'hybrid'.")
+        precision_n = _normalize_precision(precision) if mode in ("semantic", "hybrid") else None
         ids = self._resolve_query_ids(queries)
         run = Run()
         desc = f"batch_search(mode={mode!r}, rerank={rerank_with!r})"
         dense_options = dict(precision=precision_n, rerank=rerank_with, rerank_depth=rerank_depth)
-        precisions = {precision_n, rerank_with} - {None}
-        inputs = self._batch_query_inputs(ids, precisions if mode in ("semantic", "hybrid") else set())
+        precisions = {precision_n, rerank_with} - {None} if mode in ("semantic", "hybrid") else set()
+        inputs = self._batch_query_inputs(ids, precisions, need_text=mode != "semantic")
         for query_id, query_text, vectors in tqdm(inputs, total=len(ids), desc=desc, unit="queries"):
             if mode == "lexical":
                 if query_text is None:
@@ -876,7 +986,7 @@ class Index:
                     )
             elif mode == "semantic":
                 ranked = self._semantic_rank(vectors=vectors, limit=top_k, **dense_options)
-            elif mode == "hybrid":
+            else:
                 if query_text is None:
                     raise ValueError(
                         f"Query {query_id!r} has no stored query text for mode='hybrid' (lexical stage)."
@@ -886,10 +996,8 @@ class Index:
                     vectors=vectors, limit=candidate_limit, **dense_options
                 )
                 ranked = self._reciprocal_rank_fusion(lexical, semantic, rrf_k)
-            else:
-                raise ValueError(f"Unknown mode {mode!r}; expected 'lexical', 'semantic', or 'hybrid'.")
 
-            run[query_id] = self._materialize(ranked, top_k)
+            run[query_id] = self._materialize(ranked, top_k, include_documents=include_documents)
         return run
 
     def _has_query_text_field(self) -> bool:
@@ -902,12 +1010,20 @@ class Index:
             self.conn.execute("ALTER TABLE queries ADD COLUMN text_field TEXT NOT NULL DEFAULT 'text'")
         self.conn.executemany("UPDATE queries SET text_field=? WHERE id=?", ((field, qid) for qid in ids))
 
-    def _stored_query_text(self, query_id: str, has_field_column: bool):
+    def _stored_query_texts(self, query_ids: list[str], has_field_column: bool) -> dict[str, "str | None"]:
         # Old database files have only id and payload. Reading them never needs
         # a schema write. Custom field names can differ between query rows.
         column = "text_field" if has_field_column else "'text'"
-        row = self.conn.execute(f"SELECT payload, {column} FROM queries WHERE id=?", (query_id,)).fetchone()
-        return json.loads(row[0]).get(row[1]) if row else None
+        texts: dict[str, "str | None"] = {}
+        for group in _chunks(query_ids):
+            marks = ",".join("?" for _ in group)
+            rows = self.conn.execute(
+                f"SELECT id, payload, {column} FROM queries WHERE id IN ({marks})", group
+            )
+            for qid, payload, field in rows:
+                value = self._decode_payload(payload).get(field)
+                texts[qid] = None if value is None else str(value)
+        return texts
 
     def _resolve_query_ids(self, queries: "str | list[str] | None") -> list[str]:
         if queries is None:
@@ -943,7 +1059,7 @@ class Index:
             (column, pre, post, ellipsis, max_tokens, q, limit),
         )
         return [
-            SearchResult(id=doc_id, snippet=snippet_text, document=json.loads(payload))
+            SearchResult(id=doc_id, snippet=snippet_text, document=self._decode_payload(payload))
             for doc_id, payload, snippet_text in cur.fetchall()
         ]
 
@@ -969,7 +1085,7 @@ class Index:
             (column, pre, post, q, limit),
         )
         return [
-            SearchResult(id=doc_id, highlight=highlighted_text, document=json.loads(payload))
+            SearchResult(id=doc_id, highlight=highlighted_text, document=self._decode_payload(payload))
             for doc_id, payload, highlighted_text in cur.fetchall()
         ]
 
@@ -1097,42 +1213,56 @@ class Index:
             for doc_id in ranked_ids
         ]
 
-    def _materialize(self, ranked, limit: int) -> list[SearchResult]:
+    def _materialize(self, ranked, limit: int, *, include_documents=True) -> list[SearchResult]:
         hits = ranked[:limit]
         ids = [doc_id for doc_id, _ in hits]
         payloads = {}
-        # Older SQLite builds allow at most 999 bound variables in a statement.
-        for start in range(0, len(ids), 900):
-            group = ids[start:start + 900]
-            placeholders = ",".join(["?"] * len(group))
+        column = "payload" if include_documents else "NULL"
+        for group in _chunks(ids):
+            placeholders = ",".join("?" for _ in group)
             payloads.update(self.conn.execute(
-                f"SELECT id, payload FROM documents WHERE id IN ({placeholders})", group
+                f"SELECT id, {column} FROM documents WHERE id IN ({placeholders})", group
             ))
-        return [
-            SearchResult(id=doc_id, document=json.loads(payloads[doc_id]), **extra)
-            for doc_id, extra in hits if doc_id in payloads
-        ]
+        found = ((doc_id, extra) for doc_id, extra in hits if doc_id in payloads)
+        if not include_documents:
+            return [SearchResult(id=doc_id, **extra) for doc_id, extra in found]
+        return [SearchResult(id=doc_id, document=self._decode_payload(payloads[doc_id]), **extra)
+                for doc_id, extra in found]
 
     # -- sqlite-vec search internals ----------------------------------------
 
-    def _stored_query_vectors(self, query_id, precisions):
-        if query_id is None:
-            return {}
-        stored = {
-            precision: _EmbeddingTable(self.conn, "queries", precision)._get_blob(query_id)
-            for precision in precisions
-        }
-        if None in stored.values() and "float" not in stored:
-            stored["float"] = self.query_embeddings._get_blob(query_id)
-        return {p: blob for p, blob in stored.items() if blob is not None}
+    def _stored_query_vectors_batch(self, query_ids, precisions, available):
+        unique_ids = list(dict.fromkeys(query_ids))
+        stored = {qid: {} for qid in unique_ids}
+        if not unique_ids or not available:
+            return stored
+        for precision in precisions & available:
+            for group in _chunks(unique_ids):
+                marks = ",".join("?" for _ in group)
+                rows = self.conn.execute(
+                    f"SELECT d.id, v.embedding FROM vec_queries_{precision} v "
+                    f"JOIN queries d ON d.rowid = v.rowid WHERE d.id IN ({marks})",
+                    group,
+                )
+                for qid, blob in rows:
+                    stored[qid][precision] = blob
+        if "float" not in precisions and "float" in available:
+            need_float = [qid for qid, vecs in stored.items() if not (precisions <= vecs.keys())]
+            for group in _chunks(need_float):
+                marks = ",".join("?" for _ in group)
+                rows = self.conn.execute(
+                    f"SELECT d.id, v.embedding FROM vec_queries_float v "
+                    f"JOIN queries d ON d.rowid = v.rowid WHERE d.id IN ({marks})",
+                    group,
+                )
+                for qid, blob in rows:
+                    stored[qid]["float"] = blob
+        return stored
 
-    def _query_vectors(self, queries, precisions):
-        """Use indexed vectors first. Encode the remaining texts in one model call."""
-        vectors = []
+    def _encode_missing_vectors(self, queries, vectors, precisions):
         missing = {}
         for pos, (query_id, text) in enumerate(queries):
-            stored = self._stored_query_vectors(query_id, precisions)
-            vectors.append(stored)
+            stored = vectors[pos]
             if "float" in stored or precisions <= stored.keys():
                 continue
             if text is None:
@@ -1140,7 +1270,6 @@ class Index:
             if self._model is None:
                 raise RuntimeError("No compatible query embedding. Attach a model or index a query vector.")
             missing[pos] = text
-
         if not missing:
             return vectors
         encoded = self._model.encode_queries(list(missing.values()))
@@ -1150,14 +1279,33 @@ class Index:
             vectors[pos]["float"] = np.asarray(vector, dtype=np.float32).tobytes()
         return vectors
 
-    def _batch_query_inputs(self, ids, precisions):
-        has_field_column = self._has_query_text_field()
-        for offset in range(0, len(ids), 32):
-            batch = [
-                (qid, self._stored_query_text(qid, has_field_column))
-                for qid in ids[offset:offset + 32]
-            ]
-            vectors = self._query_vectors(batch, precisions) if precisions else repeat(None)
+    def _query_vectors(self, queries, precisions):
+        """Use indexed vectors first. Encode the remaining texts in one model call."""
+        query_ids = [qid for qid, _ in queries if qid is not None]
+        available = {p for p in _PRECISIONS if self._table_exists(f"vec_queries_{p}")} if query_ids else set()
+        stored_map = self._stored_query_vectors_batch(query_ids, precisions, available)
+        vectors = [dict(stored_map[qid]) if qid is not None else {} for qid, _ in queries]
+        return self._encode_missing_vectors(queries, vectors, precisions)
+
+    def _batch_query_inputs(self, ids, precisions, *, need_text=True):
+        has_field_column = None
+        available = {p for p in _PRECISIONS if self._table_exists(f"vec_queries_{p}")} if precisions else set()
+        for group in _chunks(ids, 32):
+            stored_map = self._stored_query_vectors_batch(group, precisions, available) if precisions else None
+            if need_text:
+                text_ids = group
+            elif precisions:
+                text_ids = [qid for qid in group if "float" not in stored_map[qid] and not (precisions <= stored_map[qid].keys())]
+            else:
+                text_ids = []
+            if text_ids and has_field_column is None:
+                has_field_column = self._has_query_text_field()
+            texts = self._stored_query_texts(text_ids, has_field_column) if text_ids else {}
+            batch = [(qid, texts.get(qid)) for qid in group]
+            if precisions:
+                vectors = self._encode_missing_vectors(batch, [dict(stored_map[qid]) for qid in group], precisions)
+            else:
+                vectors = repeat(None)
             for (qid, text), query_vectors in zip(batch, vectors):
                 yield qid, text, query_vectors
 
@@ -1194,33 +1342,41 @@ class Index:
         else:
             rows = self._score_candidates(table, precision, expr, value, candidate_ids, limit)
         field = _SCORE_FIELD[precision]
-        return [(doc_id, {field: _score_from_distance(precision, distance)}) for doc_id, distance in rows]
+        return [
+            (doc_id, {field: _score_from_distance(precision, distance)})
+            for doc_id, distance in rows
+            if _valid_distance(precision, distance)
+        ]
+
+    def _candidate_source(self, table, precision):
+        # CROSS JOIN puts the document IDs first, giving vec0 a rowid point lookup.
+        return f"documents AS d CROSS JOIN {table} AS v ON v.rowid = d.rowid", "v.embedding"
 
     def _score_candidates(self, table, precision, expr, value, candidate_ids, limit):
         """Point-read shortlisted embeddings. Filtered vec0 KNN reads the full vector chunks."""
         if limit <= 0 or not candidate_ids:
             return []
         distance_fn = "vec_distance_hamming" if precision == "binary" else "vec_distance_cosine"
+        source, embedding = self._candidate_source(table, precision)
         distances = []
-        # Leave room for the query vector on SQLite builds with a 999-variable limit.
-        for offset in range(0, len(candidate_ids), 900):
-            batch = candidate_ids[offset:offset + 900]
-            placeholders = ",".join(["?"] * len(batch))
-            # CROSS JOIN keeps the shortlisted document IDs on the outside of the
-            # loop, giving vec0 a single rowid equality for each candidate.
-            distances.extend(self.conn.execute(
-                f"SELECT d.id, {distance_fn}(v.embedding, {expr}) "
-                f"FROM documents AS d CROSS JOIN {table} AS v "
-                f"WHERE d.id IN ({placeholders}) AND v.rowid = d.rowid",
+        for batch in _chunks(candidate_ids):
+            placeholders = ",".join("?" for _ in batch)
+            rows = self.conn.execute(
+                f"SELECT d.id, {distance_fn}({embedding}, {expr}) FROM {source} "
+                f"WHERE d.id IN ({placeholders})",
                 [value, *batch],
-            ))
+            )
+            distances.extend((doc_id, dist) for doc_id, dist in rows if _valid_distance(precision, dist))
         return heapq.nsmallest(limit, distances, key=lambda hit: (hit[1], hit[0]))
 
     def _rowids_for_ids(self, collection: str, ids: "list[str]") -> "dict[str, int]":
         ids = [str(i) for i in ids]
-        placeholders = ",".join("?" for _ in ids)
-        cur = self.conn.execute(f"SELECT id, rowid FROM {collection} WHERE id IN ({placeholders})", ids)
-        return {row[0]: row[1] for row in cur.fetchall()}
+        rowids: dict[str, int] = {}
+        for group in _chunks(ids):
+            placeholders = ",".join("?" for _ in group)
+            cur = self.conn.execute(f"SELECT id, rowid FROM {collection} WHERE id IN ({placeholders})", group)
+            rowids.update(cur.fetchall())
+        return rowids
 
     def _table_exists(self, name: str) -> bool:
         return self.conn.execute(
@@ -1229,7 +1385,13 @@ class Index:
 
     # -- storage internals -----------------------------------------------
 
+    def _is_snapshot(self):
+        app_id, = self.conn.execute("PRAGMA application_id").fetchone()
+        return app_id == _SNAPSHOT_ID
+
     def _create_tables(self) -> None:
+        if self._is_snapshot():
+            raise ValueError("Open this read-only generation with Snapshot.open(directory)")
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
         )
@@ -1300,8 +1462,9 @@ class Index:
         if text_batch:
             # FTS5 has no INSERT OR REPLACE, so delete first.
             ids = [row[0] for row in text_batch]
-            placeholders = ",".join("?" for _ in ids)
-            self.conn.execute(f"DELETE FROM documents_fts WHERE id IN ({placeholders})", ids)
+            for group in _chunks(ids):
+                placeholders = ",".join("?" for _ in group)
+                self.conn.execute(f"DELETE FROM documents_fts WHERE id IN ({placeholders})", group)
             self.conn.executemany("INSERT INTO documents_fts (id, text) VALUES (?, ?)", text_batch)
         return self._rowids_for_ids(table, [row[0] for row in payload_batch])
 
@@ -1319,7 +1482,6 @@ class Index:
                 raise ValueError(f"Expected a one-dimensional embedding for {item_id!r}")
             rows.append((id_rowids[item_id], vector.tobytes()))
         rowids = list(id_rowids.values())
-        placeholders = ",".join("?" for _ in rowids)
         for precision in _PRECISIONS:
             vec_table = f"vec_{table}_{precision}"
             insert_rows = bool(rows) and precision in precisions
@@ -1327,7 +1489,9 @@ class Index:
                 self._ensure_vec_table(vec_table, precision, len(emb_batch[0][1]))
             elif not self._table_exists(vec_table):
                 continue
-            self.conn.execute(f"DELETE FROM {vec_table} WHERE rowid IN ({placeholders})", rowids)
+            for group in _chunks(rowids):
+                placeholders = ",".join("?" for _ in group)
+                self.conn.execute(f"DELETE FROM {vec_table} WHERE rowid IN ({placeholders})", group)
             if insert_rows:
                 expr = _QUANTIZE_EXPR[precision]
                 self.conn.executemany(f"INSERT INTO {vec_table} (rowid, embedding) VALUES (?, {expr})", rows)
