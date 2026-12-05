@@ -1,8 +1,15 @@
-"""Exact binary, int8, and float vector search over in-memory or mapped matrices."""
+"""Exact binary, int4, int8, int16, and float vector search over in-memory or mapped matrices."""
 from __future__ import annotations
 
 import numpy as np
 
+from .int4 import (
+    cosine_int4_similarities,
+    dot_int4_scaled,
+    int4_row_norms,
+    unpack_int4_rows_f32,
+    unpack_int4_vector,
+)
 from .ivf import IVF_MIN_DOCS, IVFIndex
 from .kernels import (
     PACKED_ROWS,
@@ -43,7 +50,7 @@ def _open_array(path):
         return np.load(path)
 
 
-def _pack_float(rows, norms, directory, budget):
+def _pack_cosine(rows, norms, directory, budget, prefix: str):
     count, dim = rows.shape
     if count == 0 or not np.all(norms > 0.0):
         return None, None
@@ -56,13 +63,13 @@ def _pack_float(rows, norms, directory, budget):
     if not np.isfinite(peaks).all():
         return None, None
     if count >= IVF_MIN_DOCS:
-        return None, IVFIndex.build(rows, norms, peaks, directory, budget)
+        return None, IVFIndex.build(rows, norms, peaks, directory, budget, prefix=prefix)
 
     scales = np.maximum((peaks / 127.0).astype(np.float32), np.finfo(np.float32).tiny)
     scales64 = scales.astype(np.float64)
     blocks = (count + PACKED_ROWS - 1) // PACKED_ROWS
     packed = np.lib.format.open_memmap(
-        directory / "float-i8.npy", mode="w+", dtype=np.int8, shape=(blocks, dim, PACKED_ROWS)
+        directory / f"{prefix}-i8.npy", mode="w+", dtype=np.int8, shape=(blocks, dim, PACKED_ROWS)
     )
     for start in range(0, count, width):
         stop = min(count, start + width)
@@ -72,7 +79,7 @@ def _pack_float(rows, norms, directory, budget):
         quant = np.clip(np.rint(unit / scales64), -127.0, 127.0).astype(np.int8)
         codes.reshape(-1, dim)[:stop - start] = quant
         dest[:] = codes.swapaxes(1, 2)
-    np.save(directory / "float-scales.npy", scales)
+    np.save(directory / f"{prefix}-scales.npy", scales)
     return (packed, scales), None
 
 
@@ -202,11 +209,12 @@ class BinaryMatrix(_VectorMatrix):
 
 
 class _CosineMatrix(_VectorMatrix):
-    """Exact float64 cosine search backed by float32/int8 storage and fast candidate filtering."""
+    """Exact float64 cosine search backed by float32/int16/int8/int4 storage and fast candidate filtering."""
 
     _PREFIX = ""
     _TABLE = ""
     _DTYPE = np.float32
+    _PACK_SNAPSHOT = False
 
     def __init__(self, keys, rows, norms, packed=None, ivf=None):
         super().__init__(keys, rows)
@@ -222,20 +230,42 @@ class _CosineMatrix(_VectorMatrix):
             self.safe_f32 = True
         else:
             self.safe_f32 = bool(
-                self._DTYPE == np.int8 or (nonzero.min() >= 1e-15 and nonzero.max() <= 1e15)
+                self._DTYPE in (np.uint8, np.int8, np.int16)
+                or (nonzero.min() >= 1e-15 and nonzero.max() <= 1e15)
             )
+
+    @classmethod
+    def _storage_width(cls, dim: int) -> int:
+        return dim
+
+    @classmethod
+    def _compute_norms(cls, rows):
+        return row_norms(rows)
+
+    def _dot_scaled(self, query_f32):
+        return dot_rows_scaled(self.rows, self.inv_norms_f32, query_f32)
+
+    def _cosine_sims(self, query_f64, query_norm: float, positions):
+        return cosine_similarities(self.rows, self.norms, query_f64, query_norm, positions)
+
+    def _decode_query(self, blob: bytes):
+        return np.frombuffer(blob, dtype=self._DTYPE)
+
+    def _window_f32(self, window_rows):
+        return window_rows if self._DTYPE == np.float32 else window_rows.astype(np.float32)
 
     @classmethod
     def read(cls, conn, dim: int, directory=None):
         count, = conn.execute(
             f"SELECT count(*) FROM {cls._TABLE} v JOIN documents d ON d.rowid = v.rowid"
         ).fetchone()
+        width = cls._storage_width(dim)
         keys = _allocate(directory, f"{cls._PREFIX}-rowids.npy", (count,), np.int64)
-        rows = _allocate(directory, f"{cls._PREFIX}.npy", (count, dim), cls._DTYPE)
+        rows = _allocate(directory, f"{cls._PREFIX}.npy", (count, width), cls._DTYPE)
         norms = _allocate(directory, f"{cls._PREFIX}-norms.npy", (count,), np.float64)
         if count:
             budget = max(_MIN_WINDOW_BUDGET, workspace(conn))
-            item_bytes = dim * np.dtype(cls._DTYPE).itemsize
+            item_bytes = width * np.dtype(cls._DTYPE).itemsize
             block = max(1, budget // (item_bytes * 2 + 16))
             cursor = conn.execute(
                 f"SELECT d.rowid, v.embedding FROM {cls._TABLE} v "
@@ -245,14 +275,16 @@ class _CosineMatrix(_VectorMatrix):
             while batch := cursor.fetchmany(block):
                 ids, blobs = zip(*batch)
                 stop = start + len(batch)
-                chunk = np.frombuffer(b"".join(blobs), dtype=cls._DTYPE).reshape(len(batch), dim)
+                chunk = np.frombuffer(b"".join(blobs), dtype=cls._DTYPE).reshape(len(batch), width)
                 keys[start:stop] = ids
                 rows[start:stop] = chunk
-                norms[start:stop] = row_norms(chunk)
+                norms[start:stop] = cls._compute_norms(chunk)
                 start = stop
         packed, ivf = None, None
-        if directory is not None and cls._PREFIX == "float":
-            packed, ivf = _pack_float(rows, norms, directory, max(_MIN_WINDOW_BUDGET, workspace(conn)))
+        if directory is not None and cls._PACK_SNAPSHOT:
+            packed, ivf = _pack_cosine(
+                rows, norms, directory, max(_MIN_WINDOW_BUDGET, workspace(conn)), cls._PREFIX
+            )
         return cls(keys, rows, norms, packed, ivf)
 
     @classmethod
@@ -261,16 +293,16 @@ class _CosineMatrix(_VectorMatrix):
         rows = _open_array(directory / f"{cls._PREFIX}.npy")
         norms = _open_array(directory / f"{cls._PREFIX}-norms.npy")
         packed, ivf = None, None
-        if cls._PREFIX == "float":
-            ivf = IVFIndex.open(directory, _open_array)
+        if cls._PACK_SNAPSHOT:
+            ivf = IVFIndex.open(directory, _open_array, prefix=cls._PREFIX)
             if ivf is None:
-                scales_path = directory / "float-scales.npy"
+                scales_path = directory / f"{cls._PREFIX}-scales.npy"
                 if scales_path.exists():
-                    packed = (_open_array(directory / "float-i8.npy"), np.load(scales_path))
+                    packed = (_open_array(directory / f"{cls._PREFIX}-i8.npy"), np.load(scales_path))
         return cls(keys, rows, norms, packed, ivf)
 
     def _exact_topk(self, candidates, query_f64, query_norm: float, limit: int):
-        exact_scores = cosine_similarities(self.rows, self.norms, query_f64, query_norm, candidates)
+        exact_scores = self._cosine_sims(query_f64, query_norm, candidates)
         top_indices = winners(exact_scores, limit)
         chosen_scores = exact_scores[top_indices]
         valid = np.isfinite(chosen_scores)
@@ -306,7 +338,7 @@ class _CosineMatrix(_VectorMatrix):
             return self._exact_topk(candidates, query_f64, query_norm, limit)
         if self.packed is not None:
             return self._packed_search_one(query_f64, query_norm, unit_query, limit)
-        approx_scores = dot_rows_scaled(self.rows, self.inv_norms_f32, unit_query.astype(np.float32))
+        approx_scores = self._dot_scaled(unit_query.astype(np.float32))
         top_indices = winners(approx_scores, limit)
         kth_score = approx_scores[top_indices[-1]]
         if not np.isfinite(kth_score):
@@ -341,7 +373,7 @@ class _CosineMatrix(_VectorMatrix):
         for start in range(0, row_count, window_width):
             stop = min(row_count, start + window_width)
             window_rows = self.rows[start:stop]
-            window_f32 = window_rows if self._DTYPE == np.float32 else window_rows.astype(np.float32)
+            window_f32 = self._window_f32(window_rows)
             window_inv_norms = self.inv_norms_f32[start:stop]
             window_scores = (queries_f32 @ window_f32.T) * window_inv_norms
             if not np.all(window_inv_norms > 0.0):
@@ -351,7 +383,7 @@ class _CosineMatrix(_VectorMatrix):
                 if len(local_hits):
                     candidates = start + local_hits
                     query_f64, query_norm, _ = prepared_queries[query_index]
-                    exact_scores = cosine_similarities(self.rows, self.norms, query_f64, query_norm, candidates)
+                    exact_scores = self._cosine_sims(query_f64, query_norm, candidates)
                     best_positions[query_index], best_scores[query_index] = _merge_topk(
                         best_positions[query_index], best_scores[query_index], candidates, exact_scores, limit
                     )
@@ -366,7 +398,7 @@ class _CosineMatrix(_VectorMatrix):
         prepared = []
         valid_idx = []
         for i, blob in enumerate(query_blobs):
-            item = _prepare_query(np.frombuffer(blob, dtype=self._DTYPE))
+            item = _prepare_query(self._decode_query(blob))
             if item is not None:
                 valid_idx.append(i)
                 prepared.append(item)
@@ -401,7 +433,7 @@ class _CosineMatrix(_VectorMatrix):
     def score_rowids(self, query_blob: bytes, rowids, k: int):
         if k <= 0:
             return [], []
-        prepared = _prepare_query(np.frombuffer(query_blob, dtype=self._DTYPE))
+        prepared = _prepare_query(self._decode_query(query_blob))
         if prepared is None:
             return [], []
         q64, q_norm, _ = prepared
@@ -411,20 +443,56 @@ class _CosineMatrix(_VectorMatrix):
         return self._exact_topk(positions, q64, q_norm, k)
 
 
+class Int4Matrix(_CosineMatrix):
+    _PREFIX = "int4"
+    _TABLE = "vec_documents_int4"
+    _DTYPE = np.uint8
+
+    @classmethod
+    def _storage_width(cls, dim: int) -> int:
+        return (dim + 1) // 2
+
+    @classmethod
+    def _compute_norms(cls, rows):
+        return int4_row_norms(rows)
+
+    def _dot_scaled(self, query_f32):
+        return dot_int4_scaled(self.rows, self.inv_norms_f32, query_f32)
+
+    def _cosine_sims(self, query_f64, query_norm: float, positions):
+        return cosine_int4_similarities(self.rows, self.norms, query_f64, query_norm, positions)
+
+    def _decode_query(self, blob: bytes):
+        return unpack_int4_vector(np.frombuffer(blob, dtype=np.uint8))
+
+    def _window_f32(self, window_rows):
+        return unpack_int4_rows_f32(window_rows)
+
+
 class Int8Matrix(_CosineMatrix):
     _PREFIX = "int8"
     _TABLE = "vec_documents_int8"
     _DTYPE = np.int8
 
 
+class Int16Matrix(_CosineMatrix):
+    _PREFIX = "int16"
+    _TABLE = "vec_documents_int16"
+    _DTYPE = np.int16
+    _PACK_SNAPSHOT = True
+
+
 class FloatMatrix(_CosineMatrix):
     _PREFIX = "float"
     _TABLE = "vec_documents_float"
     _DTYPE = np.float32
+    _PACK_SNAPSHOT = True
 
 
 MATRIX_CLASSES = {
     "binary": BinaryMatrix,
+    "int4": Int4Matrix,
     "int8": Int8Matrix,
+    "int16": Int16Matrix,
     "float": FloatMatrix,
 }

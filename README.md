@@ -6,7 +6,7 @@
 ``scrydb``'s purpose is making lexical, dense, and hybrid search possible with [SQLite](https://sqlite.org/). Hardware requirements are kept low and everything is self-contained in a single file, i.e., the raw documents, their embeddings, and the lexical index are stored in a single SQLite file.
 
 - Lexical search is made possible by the [FTS5 extension for SQLite](https://sqlite.org/fts5.html).
-- Semantic search can use binary Hamming distance, int8 cosine similarity, or float cosine similarity. Use `rerank="float"` to score the first-stage candidates with their full vectors.
+- Semantic search can use binary Hamming distance or int4, int8, int16 (default high-precision storage), or float32 cosine similarity. Use `rerank=True` (defaults to `"int16"`, falling back to `"float"`) to score first-stage candidates with higher precision.
 - Hybrid search relies on [Reciprocal Rank Fusion](https://dl.acm.org/doi/10.1145/1571941.1572114) to fuse lexical and semantic search results.
 
 The library is compatible with [Sentence Transformers](https://www.sbert.net/index.html). However, it is also possible to store precomputed embeddings for both queries and documents.
@@ -37,7 +37,7 @@ idx.index_documents(
     id_field="docid",
     text_field="text",
     embedding_field="embedding",
-    store_int8_embeddings=True,  # opt in to int8 storage alongside binary/float
+    store_int8_embeddings=True,  # opt in to int8 storage alongside binary/int16
     )
 
 idx.index_queries(
@@ -51,8 +51,8 @@ idx.index_queries(
 idx.batch_search(mode="lexical").write_trec("./path/to/lexical/run")
 idx.batch_search(mode="semantic", precision="binary").write_trec("./path/to/binary/run")
 idx.batch_search(mode="semantic", precision="int8").write_trec("./path/to/int8/run")
-idx.batch_search(mode="semantic", precision="float").write_trec("./path/to/float/run")
-idx.batch_search(mode="semantic", precision="binary", rerank="float").write_trec("./path/to/binary-rerank-float/run")
+idx.batch_search(mode="semantic", precision="int16").write_trec("./path/to/int16/run")
+idx.batch_search(mode="semantic", precision="binary", rerank=True).write_trec("./path/to/binary-rerank-int16/run")
 idx.batch_search(mode="hybrid").write_trec("./path/to/hybrid/run")
 ```
 
@@ -73,15 +73,17 @@ indexed text column (default 0.9). FTS5 fixes its BM25 constants at
 `search()`/`batch_search()` take three orthogonal knobs:
 
 - `mode` — `"lexical"` (BM25 over FTS5), `"semantic"` (vector search), or `"hybrid"` (Reciprocal Rank Fusion of both).
-- `precision` — which vector representation `mode="semantic"`/the semantic side of `mode="hybrid"` ranks with: `"binary"` (default), `"int8"`, or `"float"`.
-- `rerank` — `False` (default), or a second-stage rerank over the top candidates from `mode`, at `"binary"`, `"int8"`, or `"float"` precision (`True` is a synonym for `"float"`).
+- `precision` — which vector representation `mode="semantic"`/the semantic side of `mode="hybrid"` ranks with: `"binary"` (default), `"int4"`, `"int8"`, `"int16"`, or `"float"`.
+- `rerank` — `False` (default), `True` (rerank with `"int16"`, falling back to `"float"` on float-only indexes), or an explicit precision (`"binary"`, `"int4"`, `"int8"`, `"int16"`, or `"float"`).
 
 ```python
 idx.search("some query", mode="lexical")                                         # BM25
-idx.search("some query", mode="lexical", rerank="float")                         # BM25 >> Float/Cosine
+idx.search("some query", mode="lexical", rerank=True)                            # BM25 >> Int16/Cosine
 idx.search("some query", mode="semantic", precision="binary")                    # Binary/Hamming
-idx.search("some query", mode="semantic", precision="int8")                      # Int8/Cosine
-idx.search("some query", mode="semantic", precision="binary", rerank="float")    # Binary >> Float/Cosine
+idx.search("some query", mode="semantic", precision="int4")                      # Int4/Cosine (opt-in)
+idx.search("some query", mode="semantic", precision="int8")                      # Int8/Cosine (opt-in)
+idx.search("some query", mode="semantic", precision="int16")                     # Int16/Cosine
+idx.search("some query", mode="semantic", precision="binary", rerank=True)       # Binary >> Int16/Cosine
 idx.search("some query", mode="hybrid", rerank=True)                             # Hybrid/RRF
 ```
 
@@ -119,7 +121,7 @@ with Snapshot.open("snapshot-001") as reader:
     hits = reader.search("lung development")
 ```
 
-For faster approximate `precision="float"` search on large snapshots, pass
+For faster approximate `precision="int16"` (or `precision="float"`) search on large snapshots, pass
 `nprobe` (for example `nprobe=64`) to `search()` or `batch_search()`; omit it
 for exact search.
 
@@ -213,10 +215,10 @@ Notes:
 - **Plain Python access**: `docker run --rm -it -v "$PWD/data":/data --entrypoint python3 scrydb`
   drops into an interpreter with `scrydb` importable.
 
-For embedded inputs, the CLI stores binary and float vectors by default.
-Pass `--no-store-full` to `index` or `auto` to omit the float copy for
-documents and stored queries. Add `--store-int8` to keep an int8 copy as
-well. A float rerank requires stored float document vectors.
+For embedded inputs, the CLI stores binary and int16 vectors by default.
+Pass `--no-store-int16` to `index` or `auto` to omit the int16 copy for
+documents and stored queries. Add `--store-full`, `--store-int8`, or
+`--store-int4` to store float32, int8, or int4 copies as well.
 
 ## Development / editable installs
 

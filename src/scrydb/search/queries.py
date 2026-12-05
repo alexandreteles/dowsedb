@@ -11,7 +11,25 @@ import numpy as np
 from ..storage import vectors as vector_storage
 from ..storage.sqlite import chunks, has_query_text_field, stored_query_texts, table_exists
 from ..vector.matrix import workspace
-from .precision import NUMPY_DTYPE, POPCOUNT_U8, PRECISIONS, valid_distance
+from .precision import NUMPY_DTYPE, POPCOUNT_U8, PRECISIONS, normalize_rerank, valid_distance
+
+
+def resolve_rerank(conn: sqlite3.Connection, rerank: "bool | str | None") -> "str | None":
+    """Resolve ``rerank=`` against *conn*, defaulting ``True`` to ``int16`` (or ``float`` on float-only indexes)."""
+    if rerank is True:
+        default = (
+            "float"
+            if not table_exists(conn, "vec_documents_int16") and table_exists(conn, "vec_documents_float")
+            else "int16"
+        )
+        return normalize_rerank(rerank, default_precision=default)
+    return normalize_rerank(rerank)
+
+
+def _has_query_sources(stored: dict, needed: set[str]) -> bool:
+    if needed <= stored.keys() or "float" in stored:
+        return True
+    return "int16" in stored and "float" not in needed
 
 
 def resolve_query_ids(queries: "str | list[str] | None", stored_queries) -> "list[str]":
@@ -32,16 +50,16 @@ def require_vector_dim(conn: sqlite3.Connection, precision: str) -> "int | None"
 
 
 def resolve_query_blob(precision: str, vectors: dict, dim: int) -> bytes:
-    source = precision if precision in vectors else "float"
-    value = vectors[source]
-    if source != precision:
-        vector = np.frombuffer(value, np.float32)
-        if vector.size != dim:
+    if precision in vectors:
+        value = vectors[precision]
+        if len(value) != vector_storage.byte_size(precision, dim):
             raise sqlite3.OperationalError(f"Dimension mismatch: expected {dim} components")
-        return vector_storage.encode(vector, precision)
-    if len(value) != vector_storage.byte_size(precision, dim):
+        return value
+    source = "float" if "float" in vectors else "int16"
+    vector = np.frombuffer(vectors[source], NUMPY_DTYPE[source])
+    if vector.size != dim:
         raise sqlite3.OperationalError(f"Dimension mismatch: expected {dim} components")
-    return value
+    return vector_storage.encode(vector, precision)
 
 
 def _fetch_query_blobs(conn: sqlite3.Connection, query_ids, precision: str, stored: dict) -> None:
@@ -63,9 +81,14 @@ def _stored_query_vectors_batch(conn: sqlite3.Connection, query_ids, precisions,
         return stored
     for precision in precisions & available:
         _fetch_query_blobs(conn, unique_ids, precision, stored)
-    if "float" not in precisions and "float" in available:
-        need_float = [query_id for query_id, vecs in stored.items() if not (precisions <= vecs.keys())]
-        _fetch_query_blobs(conn, need_float, "float", stored)
+    if "int16" in available and "int16" not in precisions and "float" not in precisions:
+        need_int16 = [query_id for query_id, vecs in stored.items() if not _has_query_sources(vecs, precisions)]
+        if need_int16:
+            _fetch_query_blobs(conn, need_int16, "int16", stored)
+    if "float" in available and "float" not in precisions:
+        need_float = [query_id for query_id, vecs in stored.items() if not _has_query_sources(vecs, precisions)]
+        if need_float:
+            _fetch_query_blobs(conn, need_float, "float", stored)
     return stored
 
 
@@ -73,7 +96,7 @@ def _encode_missing_vectors(model, queries, vectors, precisions):
     missing = {}
     for position, (query_id, text) in enumerate(queries):
         stored = vectors[position]
-        if "float" in stored or precisions <= stored.keys():
+        if _has_query_sources(stored, precisions):
             continue
         if text is None:
             raise ValueError(f"Query {query_id!r} has no compatible embedding or text to encode")
@@ -107,7 +130,7 @@ def _ids_needing_text(group, stored_map, precisions, need_text: bool):
     return [
         query_id
         for query_id in group
-        if "float" not in stored_map[query_id] and not (precisions <= stored_map[query_id].keys())
+        if not _has_query_sources(stored_map[query_id], precisions)
     ]
 
 
@@ -153,17 +176,27 @@ def stream_candidate_scores(conn: sqlite3.Connection, table: str, precision: str
 
 
 def _stream_cursor_scores(cursor, precision: str, query_vector: np.ndarray, fetch_width: int):
+    from ..vector.int4 import cosine_int4_similarities, int4_row_norms, unpack_int4_vector
     from ..vector.kernels import cosine_similarities, row_norms
 
-    query_f64 = None if precision == "binary" else query_vector.astype(np.float64)
-    query_norm = 0.0 if query_f64 is None else float(np.sqrt(np.dot(query_f64, query_f64)))
+    if precision == "binary":
+        query_f64 = None
+        query_norm = 0.0
+    elif precision == "int4":
+        query_f64 = unpack_int4_vector(query_vector)
+        query_norm = float(np.sqrt(np.dot(query_f64, query_f64)))
+    else:
+        query_f64 = query_vector.astype(np.float64)
+        query_norm = float(np.sqrt(np.dot(query_f64, query_f64)))
     if precision != "binary" and (query_norm == 0.0 or not isfinite(query_norm)):
         return
     while batch := cursor.fetchmany(fetch_width):
         doc_ids, blobs = zip(*batch)
-        matrix = np.frombuffer(b"".join(blobs), query_vector.dtype).reshape(len(batch), -1)
+        matrix = np.frombuffer(b"".join(blobs), NUMPY_DTYPE[precision]).reshape(len(batch), -1)
         if precision == "binary":
             scores = POPCOUNT_U8[matrix ^ query_vector].sum(axis=1)
+        elif precision == "int4":
+            scores = cosine_int4_similarities(matrix, int4_row_norms(matrix), query_f64, query_norm)
         else:
             scores = cosine_similarities(matrix, row_norms(matrix), query_f64, query_norm)
         yield from zip(doc_ids, scores.tolist())

@@ -20,15 +20,29 @@ def vector_dimension(conn, table: str) -> "int | None":
 def encode(vector: np.ndarray, precision: str) -> bytes:
     if precision == "binary":
         return np.packbits(vector > 0, bitorder="little").tobytes()
+    if precision == "int4":
+        from ..vector.int4 import quantize_int4
+
+        return quantize_int4(vector).tobytes()
     if precision == "int8":
         from ..vector.kernels import quantize_int8
 
         return quantize_int8(vector).tobytes()
-    return vector.tobytes()
+    if precision == "int16":
+        from ..vector.kernels import quantize_int16
+
+        return quantize_int16(vector).tobytes()
+    return np.asarray(vector, dtype=np.float32).tobytes()
 
 
 def byte_size(precision: str, dim: int) -> int:
-    return {"float": dim * 4, "int8": dim, "binary": (dim + 7) // 8}[precision]
+    return {
+        "float": dim * 4,
+        "int16": dim * 2,
+        "int8": dim,
+        "int4": (dim + 1) // 2,
+        "binary": (dim + 7) // 8,
+    }[precision]
 
 
 def batch_dimension(rows) -> int:

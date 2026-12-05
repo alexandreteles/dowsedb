@@ -5,8 +5,8 @@ from math import isfinite
 
 import numpy as np
 
-# The three vector representations an embedding can be stored and searched in.
-PRECISIONS = ("binary", "int8", "float")
+# The vector representations an embedding can be stored and searched in.
+PRECISIONS = ("binary", "int4", "int8", "int16", "float")
 
 # Legacy/ergonomic spellings from the Hamming-distance-based v0.1.x API,
 # kept working as aliases: "hamming" was always binary/ubinary search,
@@ -16,35 +16,44 @@ PRECISION_ALIASES = {"hamming": "binary", "cosine": "float"}
 # The result field each precision's base or rerank ranking is reported under.
 SCORE_FIELD = {
     "binary": "hamming_distance",
+    "int4": "int4_similarity",
     "int8": "int8_similarity",
+    "int16": "cosine_similarity",
     "float": "cosine_similarity",
 }
 
 # NumPy dtype used to decode a precision's stored embedding blob back into an array.
-NUMPY_DTYPE = {"binary": np.uint8, "int8": np.int8, "float": np.float32}
+NUMPY_DTYPE = {
+    "binary": np.uint8,
+    "int4": np.uint8,
+    "int8": np.int8,
+    "int16": np.int16,
+    "float": np.float32,
+}
 POPCOUNT_U8 = np.array([bin(byte).count("1") for byte in range(256)], dtype=np.uint8)
 
 
 def normalize_precision(value: str) -> str:
-    """Resolve a precision name or legacy alias to 'binary', 'int8', or 'float'."""
+    """Resolve a precision name or legacy alias to a canonical precision."""
     resolved = PRECISION_ALIASES.get(value, value)
     if resolved not in PRECISIONS:
         raise ValueError(
-            f"Invalid precision {resolved!r}; expected 'binary', 'int8', or 'float' "
+            f"Invalid precision {resolved!r}; expected 'binary', 'int4', 'int8', 'int16', or 'float' "
             "(legacy aliases 'hamming'/'cosine' are also accepted)."
         )
     return resolved
 
 
-def normalize_rerank(rerank: "bool | str | None") -> "str | None":
+def normalize_rerank(rerank: "bool | str | None", default_precision: str = "int16") -> "str | None":
     """Normalize the public ``rerank=`` argument to ``None`` or a canonical precision.
 
-    ``True`` is kept as a backward-compatible synonym for ``"float"``.
+    ``True`` selects *default_precision* (``"int16"`` by default, or ``"float"``
+    when falling back on float-only indexes).
     """
     if rerank is False or rerank is None:
         return None
     if rerank is True:
-        return "float"
+        return default_precision
     return normalize_precision(rerank)
 
 

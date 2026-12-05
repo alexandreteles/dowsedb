@@ -59,6 +59,7 @@ class Run(dict):
     _SCORE_NEGATE = {
         "cosine_similarity": False,
         "int8_similarity": False,
+        "int4_similarity": False,
         "hamming_distance": True,
         "score": False,
     }

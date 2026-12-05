@@ -28,12 +28,18 @@ def index_rows(
     limit: "int | None",
     store_full_embeddings: bool,
     store_int8_embeddings: bool,
+    store_int16_embeddings: bool = True,
+    store_int4_embeddings: bool = False,
     model,
 ) -> None:
     """Ingest normalized rows into *table*, FTS5, and vector tables in atomic batches."""
     precisions = ["binary"]
+    if store_int4_embeddings:
+        precisions.append("int4")
     if store_int8_embeddings:
         precisions.append("int8")
+    if store_int16_embeddings:
+        precisions.append("int16")
     if store_full_embeddings:
         precisions.append("float")
 
