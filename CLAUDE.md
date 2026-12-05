@@ -55,7 +55,7 @@ Invariants worth preserving:
 
 ### Extension loading
 
-Dense search uses SQLite tables and Numba; IVF snapshot clustering lazily uses `faiss-cpu`'s spherical e-means, and no loadable SQLite extension is required.
+Dense search uses SQLite tables and Numba; IVF snapshot clustering lazily uses `faiss-cpu`'s spherical e-means, and no loadable SQLite extension is required. Stdlib `sqlite3` is the default database driver; `backend="libsql"` (optional extra `[libsql]`) and `conn=` injection are handled through DB-API helpers in `src/scrydb/storage/sqlite.py`.
 
 ### Model plug-in point
 

@@ -33,6 +33,7 @@ dependencies = [
 [project.optional-dependencies]
 dense = ["sentence-transformers>=3.0"]
 eval = ["pandas>=1.5"]
+libsql = ["libsql>=0.1.11"]
 test = ["pytest>=7"]
 all = ["sentence-transformers>=3.0", "pandas>=1.5"]
 

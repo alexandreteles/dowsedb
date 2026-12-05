@@ -111,6 +111,28 @@ For faster approximate `precision="int16"` (or `precision="float"`) search on la
 `nprobe` (for example `nprobe=64`) to `search()` or `batch_search()`; omit it
 for exact search.
 
+### Optional libSQL / Turso backend
+
+Install `pip install "scrydb[libsql]"` to opt in to `libsql` for local files or
+Turso embedded replicas (or pass an already-open DB-API connection via `conn=`):
+
+```python
+import os
+from scrydb import Index
+
+with Index.open(
+    "local.db",
+    backend="libsql",
+    sync_url=os.environ["TURSO_DATABASE_URL"],
+    auth_token=os.environ["TURSO_AUTH_TOKEN"],
+) as index:
+    index.sync()
+    hits = index.search("lung development", mode="hybrid", rerank=True)
+```
+
+In the CLI, pass `--backend libsql` (with optional `--sync-url` / `--auth-token`
+or `SCRYDB_BACKEND` / `SCRYDB_SYNC_URL` / `SCRYDB_AUTH_TOKEN`).
+
 ## Installing
 
 ```bash
@@ -247,7 +269,8 @@ Changing input length or model numerics can change retrieval results.
 
 - `pip install "scrydb[dense]"` / `uv pip install "scrydb[dense]"` — dense/hybrid search via `sentence-transformers`
 - `pip install "scrydb[eval]"` / `uv pip install "scrydb[eval]"` — `Run.to_dataframe()` via `pandas`
-- `pip install "scrydb[all]"` / `uv pip install "scrydb[all]"` — both
+- `pip install "scrydb[libsql]"` / `uv pip install "scrydb[libsql]"` — opt-in `libsql` backend for Turso embedded replicas
+- `pip install "scrydb[all]"` / `uv pip install "scrydb[all]"` — `dense` + `eval`
 
 
 ## Citation

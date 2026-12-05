@@ -3,12 +3,75 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from functools import wraps
+from pathlib import Path
 
 from . import vectors
 
 SNAPSHOT_ID = 0x53435253  # SCRS
+BACKENDS = ("sqlite", "libsql")
+
+
+def connect(
+    db_path: "str | Path",
+    *,
+    backend: str = "sqlite",
+    readonly: bool = False,
+    **connect_kwargs,
+):
+    """Open a SQLite or opt-in libSQL database connection."""
+    if backend == "sqlite":
+        if readonly:
+            uri = Path(db_path).as_uri() + "?mode=ro&immutable=1"
+            return sqlite3.connect(uri, uri=True, **connect_kwargs)
+        return sqlite3.connect(db_path, **connect_kwargs)
+    if backend == "libsql":
+        try:
+            import libsql
+        except ImportError as exc:
+            raise ImportError(
+                "The 'libsql' backend requires the optional libsql package. "
+                "Install it with: pip install 'scrydb[libsql]'"
+            ) from exc
+        target = Path(db_path).as_uri() + "?mode=ro&immutable=1" if readonly else str(db_path)
+        return libsql.connect(target, **connect_kwargs)
+    raise ValueError(f"Unknown backend {backend!r}; expected one of {BACKENDS}")
+
+
+def total_changes(conn) -> int:
+    """Return cumulative row modifications for *conn* across sqlite3 and libsql."""
+    changes = getattr(conn, "total_changes", None)
+    if changes is not None:
+        return changes
+    return conn.execute("SELECT total_changes()").fetchone()[0]
+
+
+def connection_stamp(conn) -> tuple[int, int]:
+    """Return ``(data_version, total_changes)`` in a single query."""
+    changes = getattr(conn, "total_changes", None)
+    if changes is not None:
+        data_version, = conn.execute("PRAGMA data_version").fetchone()
+        return data_version, changes
+    return conn.execute(
+        "SELECT (SELECT data_version FROM pragma_data_version), total_changes()"
+    ).fetchone()
+
+
+def backup_database(conn, destination: Path) -> None:
+    """Write a consistent copy of *conn* to *destination*."""
+    backup_fn = getattr(conn, "backup", None)
+    if backup_fn is not None:
+        with closing(sqlite3.connect(destination)) as copy:
+            backup_fn(copy)
+    else:
+        conn.execute("VACUUM INTO ?", (str(destination),))
+
+
+def iter_cursor(cursor, batch_size: int = 1000):
+    """Stream rows from *cursor* via ``fetchmany`` (libsql cursors are not iterable)."""
+    while batch := cursor.fetchmany(batch_size):
+        yield from batch
 
 
 def chunks(values, size: int = 900):
@@ -28,7 +91,8 @@ def savepoint(conn: sqlite3.Connection):
             try:
                 conn.execute("ROLLBACK TO scry_edit")
                 conn.execute("RELEASE scry_edit")
-            except sqlite3.OperationalError:
+            except (sqlite3.OperationalError, ValueError):
+                # libsql reports SQLite errors as ValueError.
                 pass
         raise
     else:
@@ -122,7 +186,7 @@ def documents_for_rowids(conn: sqlite3.Connection, rowids, include_documents: bo
     select = "SELECT rowid, id, payload FROM documents" if include_documents else "SELECT rowid, id FROM documents"
     for group in chunks(unique_rowids):
         placeholders = ",".join("?" for _ in group)
-        rows = conn.execute(f"{select} WHERE rowid IN ({placeholders})", group)
+        rows = conn.execute(f"{select} WHERE rowid IN ({placeholders})", group).fetchall()
         if include_documents:
             for rowid, doc_id, payload in rows:
                 result[rowid] = (doc_id, payload)
@@ -132,7 +196,8 @@ def documents_for_rowids(conn: sqlite3.Connection, rowids, include_documents: bo
 
 
 def store_query_text_field(conn: sqlite3.Connection, field: str, ids) -> None:
-    conn.executemany("UPDATE queries SET text_field=? WHERE id=?", ((field, query_id) for query_id in ids))
+    # Materialize list: libsql.Connection.executemany rejects generators.
+    conn.executemany("UPDATE queries SET text_field=? WHERE id=?", [(field, query_id) for query_id in ids])
 
 
 def stored_query_texts(
@@ -145,7 +210,7 @@ def stored_query_texts(
         placeholders = ",".join("?" for _ in group)
         rows = conn.execute(
             f"SELECT id, payload, text_field FROM queries WHERE id IN ({placeholders})", group
-        )
+        ).fetchall()
         for query_id, payload, field in rows:
             value = decode_payload(payload).get(field)
             texts[query_id] = None if value is None else str(value)

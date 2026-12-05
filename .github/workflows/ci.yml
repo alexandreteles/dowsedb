@@ -24,11 +24,11 @@ jobs:
           - { os: ubuntu-latest, python: "3.11" }
           - { os: ubuntu-latest, python: "3.12" }
           - { os: ubuntu-latest, python: "3.13" }
-          - { os: ubuntu-latest, python: "3.14" }
+          - { os: ubuntu-latest, python: "3.14", extras: "eval,test,libsql" }
           - { os: ubuntu-latest, python: "3.15" }
-          - { os: macos-latest, python: "3.11" }
+          - { os: macos-latest, python: "3.11", extras: "eval,test,libsql" }
           - { os: macos-latest, python: "3.15" }
-          - { os: windows-latest, python: "3.11" }
+          - { os: windows-latest, python: "3.11", extras: "eval,test,libsql" }
           # faiss-cpu 1.16.x currently publishes Windows wheels up to cp314.
           - { os: windows-latest, python: "3.14" }
     steps:
@@ -43,7 +43,7 @@ jobs:
         run: |
           uv python install "${{ matrix.python }}"
           uv venv --python "${{ matrix.python }}" --python-preference only-managed
-          uv pip install ".[eval,test]"
+          uv pip install ".[${{ matrix.extras || 'eval,test' }}]"
 
       - name: Run tests
         run: uv run --no-project --python .venv pytest -q

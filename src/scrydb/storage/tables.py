@@ -10,7 +10,7 @@ from typing import Iterator
 import numpy as np
 
 from ..search.precision import NUMPY_DTYPE
-from .sqlite import table_exists
+from .sqlite import iter_cursor, table_exists
 
 
 class PayloadTable(Mapping):
@@ -32,7 +32,7 @@ class PayloadTable(Mapping):
 
     def __iter__(self) -> Iterator[str]:
         cursor = self._conn.execute(f"SELECT id FROM {self._table}")
-        for (item_id,) in cursor:
+        for (item_id,) in iter_cursor(cursor):
             yield item_id
 
     def __len__(self) -> int:
@@ -89,7 +89,7 @@ class EmbeddingTable(Mapping):
         cursor = self._conn.execute(
             f"SELECT d.id FROM {self._collection} d JOIN {self._vec_table} v ON d.rowid = v.rowid"
         )
-        for (item_id,) in cursor:
+        for (item_id,) in iter_cursor(cursor):
             yield item_id
 
     def __len__(self) -> int:

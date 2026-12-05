@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .core import Index
 from .search.precision import PRECISIONS
+from .storage import sqlite as sqlite_store
 from .storage.sqlite import SNAPSHOT_ID
 from .vector.matrix import MATRIX_CLASSES
 
@@ -30,8 +30,7 @@ class Snapshot(Index):
             stage = Path(tmp) / "generation"
             stage.mkdir()
             db = stage / "index.sqlite"
-            with closing(sqlite3.connect(db)) as copy:
-                index.conn.backup(copy)
+            sqlite_store.backup_database(index.conn, db)
             with Index.open(db) as frozen, frozen.conn:
                 frozen.conn.execute("PRAGMA journal_mode=DELETE")
                 for precision in PRECISIONS:
@@ -41,11 +40,14 @@ class Snapshot(Index):
                 frozen.conn.execute(f"PRAGMA application_id={SNAPSHOT_ID}")
             stage.rename(target)
 
-    def __init__(self, db_path):
+    def __init__(self, db_path: "str | Path", *, backend: str = "sqlite", **connect_kwargs):
+        if db_path is None:
+            raise TypeError("Snapshot.open() requires a directory path")
         self.db_path = Path(db_path).resolve()
         self._mapped: dict[str, object] = {}
+        self._owns_conn = True
         db = self.db_path / "index.sqlite"
-        self.conn = sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)
+        self.conn = sqlite_store.connect(db, backend=backend, readonly=True, **connect_kwargs)
         try:
             self._configure()
             if not self._is_snapshot():
@@ -56,6 +58,26 @@ class Snapshot(Index):
             self._mapped.clear()
             self.conn.close()
             raise
+
+    @staticmethod
+    def _reject_write() -> None:
+        # Fail fast and consistently across sqlite3 and libsql (libsql raises ValueError on RO writes).
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    def index_documents(self, *args, **kwargs) -> None:
+        self._reject_write()
+
+    def index_queries(self, *args, **kwargs) -> None:
+        self._reject_write()
+
+    def optimize_fts(self) -> None:
+        self._reject_write()
+
+    def update_metadata(self, *args, **kwargs) -> None:
+        self._reject_write()
+
+    def sync(self) -> None:
+        raise NotImplementedError("Snapshots are read-only generations and cannot be synced")
 
     def _open_vectors(self) -> None:
         for precision in PRECISIONS:
