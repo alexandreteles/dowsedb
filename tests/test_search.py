@@ -580,3 +580,136 @@ def test_large_index_ivf_delta_overlay_and_nprobe(tmp_path):
         assert (new_ivf_dirs[0] / "int16-centroids.npy").is_file()
         compacted_batch = idx.batch_search(mode="semantic", precision="int16", top_k=10, include_documents=False)
         assert compacted_batch == delta_batch
+
+
+def test_batch_atomicity_nested_savepoints_and_external_transactions(tmp_path):
+    db_path = tmp_path / "atomic.db"
+    with Index.open(db_path, wal=True) as idx:
+        idx.index_documents([{"id": "x", "text": "baseline alpha", "emb": _vec(0)}])
+        idx.flush()
+        lex_ver_before = int(idx.conn.execute("SELECT value FROM dowse_meta WHERE key='lexical_version'").fetchone()[0])
+        vec_ver_before = int(idx.conn.execute("SELECT value FROM dowse_meta WHERE key='vector_version'").fetchone()[0])
+
+        # Repro: update_metadata() before index_documents() rolls back atomically on batch error.
+        with pytest.raises(RuntimeError):
+            with idx.batch():
+                idx.update_metadata({"x": {"reviewed": True}})
+                idx.index_documents([{"id": "y", "text": "uncommitted beta", "emb": _vec(1)}])
+                raise RuntimeError("abort batch")
+
+        assert "reviewed" not in idx.documents["x"]
+        assert "y" not in idx.documents
+        assert idx.search("beta", mode="lexical") == []
+        assert int(idx.conn.execute("SELECT value FROM dowse_meta WHERE key='lexical_version'").fetchone()[0]) == lex_ver_before
+        assert int(idx.conn.execute("SELECT value FROM dowse_meta WHERE key='vector_version'").fetchone()[0]) == vec_ver_before
+
+        # Nested batch() and multi-chunk index_documents() roll back cleanly on caught inner errors.
+        with idx.batch():
+            idx.index_documents([{"id": "keep1", "text": "outer keep one", "emb": _vec(2)}])
+            with pytest.raises(RuntimeError):
+                with idx.batch():
+                    idx.update_metadata({"x": {"reviewed": True}})
+                    idx.index_documents([{"id": "discard1", "text": "inner discard", "emb": _vec(3)}])
+                    raise RuntimeError("abort inner")
+            with pytest.raises(sqlite3.DatabaseError):
+                idx.index_documents(
+                    [
+                        {"id": "chunk_ok", "text": "chunk one should rollback", "emb": _vec(4)},
+                        {"id": "chunk_bad", "text": "bad dim", "emb": [1.0, 2.0]},
+                    ],
+                    batch_size=1,
+                )
+            idx.index_documents([{"id": "keep2", "text": "outer keep two", "emb": _vec(5)}])
+
+        assert "reviewed" not in idx.documents["x"]
+        assert "discard1" not in idx.documents
+        assert "chunk_ok" not in idx.documents
+        assert {r.id for r in idx.search("keep", mode="lexical")} == {"keep1", "keep2"}
+        assert idx.search("discard", mode="lexical") == []
+        assert idx.search("chunk", mode="lexical") == []
+        assert idx.search("", query_embedding=_vec(5), mode="semantic", precision="int16", top_k=1)[0].id == "keep2"
+
+    # Caller-owned BEGIN and isolation_level=None connections are respected without premature commits.
+    for isolation_kw in ({}, {"isolation_level": None}):
+        ext_path = tmp_path / f"ext_{bool(isolation_kw)}.db"
+        raw = sqlite3.connect(ext_path, **isolation_kw)
+        try:
+            with Index.open(ext_path, conn=raw) as idx:
+                idx.index_documents([{"id": "d0", "text": "seed doc", "emb": _vec(0)}])
+                idx.flush()
+                disk_ver_before = (ext_path.parent / f"{ext_path.name}.dowse" / "tantivy" / ".dowse_version").read_text().strip()
+
+                raw.execute("BEGIN")
+                idx.update_metadata({"d0": {"tag": "staged"}})
+                idx.index_documents([{"id": "d_ext", "text": "external tx doc", "emb": _vec(6)}])
+                with idx.batch():
+                    idx.index_documents([{"id": "d_ext_batch", "text": "external batch doc", "emb": _vec(7)}])
+                assert raw.in_transaction
+                assert (ext_path.parent / f"{ext_path.name}.dowse" / "tantivy" / ".dowse_version").read_text().strip() == disk_ver_before
+                assert [r.id for r in idx.search("external batch", mode="lexical")] == ["d_ext_batch", "d_ext"]
+                raw.rollback()
+
+                assert "tag" not in idx.documents["d0"]
+                assert "d_ext" not in idx.documents
+                assert "d_ext_batch" not in idx.documents
+                assert idx.search("external", mode="lexical") == []
+
+                raw.execute("BEGIN")
+                idx.index_documents([{"id": "d_committed", "text": "external committed doc", "emb": _vec(8)}])
+                assert raw.in_transaction
+                raw.commit()
+
+                assert [r.id for r in idx.search("external committed", mode="lexical")] == ["d_committed"]
+                assert idx.search("", query_embedding=_vec(8), mode="semantic", precision="int16", top_k=1)[0].id == "d_committed"
+        finally:
+            raw.close()
+
+
+def test_uncommitted_reads_and_post_commit_sidecar_publishing(tmp_path):
+    db_path = tmp_path / "uncommitted.db"
+    sidecar = tmp_path / "uncommitted.db.dowse"
+    with Index.open(db_path, wal=True) as idx:
+        idx.index_documents([{"id": "d0", "text": "initial baseline", "emb": _vec(0)}])
+        idx.index_queries([{"id": "q_ghost", "text": "ghost uncommitted", "emb": _vec(9)}])
+        assert [r.id for r in idx.search("baseline", mode="lexical")] == ["d0"]
+        assert idx.search("", query_embedding=_vec(0), mode="semantic", precision="int16", top_k=1)[0].id == "d0"
+
+        tantivy_ver_before = (sidecar / "tantivy" / ".dowse_version").read_text().strip()
+        vec_dirs_before = sorted(p.name for p in (sidecar / "vectors").iterdir())
+
+        with Index.open(db_path, readonly=True) as reader:
+            with pytest.raises(RuntimeError):
+                with idx.batch():
+                    idx.update_metadata({"d0": {"reviewed": True}})
+                    idx.index_documents([{"id": "d_ghost", "text": "ghost uncommitted secret", "emb": _vec(9)}])
+
+                    # Reads inside the transaction see uncommitted metadata, text, and vectors.
+                    assert idx.documents["d0"]["reviewed"] is True
+                    assert [r.id for r in idx.search("ghost", mode="lexical")] == ["d_ghost"]
+                    assert [r.id for r in idx.snippet("ghost")] == ["d_ghost"]
+                    assert [r.id for r in idx.highlight("ghost")] == ["d_ghost"]
+                    assert idx.search("", query_embedding=_vec(9), mode="semantic", precision="int16", top_k=1)[0].id == "d_ghost"
+                    assert idx.search("ghost", query_embedding=_vec(9), mode="hybrid", rerank=True, top_k=1)[0].id == "d_ghost"
+                    assert idx.batch_search("q_ghost", mode="lexical")["q_ghost"][0].id == "d_ghost"
+                    assert idx.batch_search("q_ghost", mode="semantic", precision="int16")["q_ghost"][0].id == "d_ghost"
+
+                    # Sidecars on disk and concurrent readonly readers remain untouched until commit.
+                    assert (sidecar / "tantivy" / ".dowse_version").read_text().strip() == tantivy_ver_before
+                    assert sorted(p.name for p in (sidecar / "vectors").iterdir()) == vec_dirs_before
+                    assert reader.search("ghost", mode="lexical") == []
+                    assert reader.search("", query_embedding=_vec(9), mode="semantic", precision="int16", top_k=1)[0].id == "d0"
+
+                    # Maintenance operations that publish sidecars are rejected inside active transactions.
+                    for fn in (idx.flush, idx.optimize, idx.optimize_fts):
+                        with pytest.raises(sqlite3.OperationalError, match="active transaction"):
+                            fn()
+
+                    raise RuntimeError("rollback ghost")
+
+        # Subsequent real commit reusing the same version numbers must not collide with rolled-back state.
+        idx.index_documents([{"id": "d_real", "text": "real committed document", "emb": _vec(10)}])
+        assert "reviewed" not in idx.documents["d0"]
+        assert "d_ghost" not in idx.documents
+        assert idx.search("ghost", mode="lexical") == []
+        assert [r.id for r in idx.search("real committed", mode="lexical")] == ["d_real"]
+        assert idx.search("", query_embedding=_vec(10), mode="semantic", precision="int16", top_k=1)[0].id == "d_real"
