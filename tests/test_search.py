@@ -713,3 +713,86 @@ def test_uncommitted_reads_and_post_commit_sidecar_publishing(tmp_path):
         assert idx.search("ghost", mode="lexical") == []
         assert [r.id for r in idx.search("real committed", mode="lexical")] == ["d_real"]
         assert idx.search("", query_embedding=_vec(10), mode="semantic", precision="int16", top_k=1)[0].id == "d_real"
+
+
+def test_catastrophic_sidecar_transaction_and_search_guards(tmp_path):
+    import unicodedata
+
+    # 1. Version gap between buffered writes must not drop committed docs from Tantivy, and flush() must publish.
+    gap_db = tmp_path / "gap.db"
+    with Index.open(gap_db) as idx:
+        idx.index_documents([{"id": "d1", "text": "alpha"}])
+        idx.conn.execute("BEGIN")
+        idx.index_documents([{"id": "d2", "text": "beta"}])
+        idx.conn.commit()
+        idx.index_documents([{"id": "d3", "text": "gamma"}])
+        idx.flush()
+        assert [r.id for r in idx.search("beta", mode="lexical")] == ["d2"]
+    with Index.open(gap_db) as reopened:
+        assert [r.id for r in reopened.search("beta", mode="lexical")] == ["d2"]
+
+    # 2. Two writable handles with buffered writes must flush and close without RecursionError.
+    dual_db = tmp_path / "dual.db"
+    with Index.open(dual_db, wal=True) as idx1, Index.open(dual_db, wal=True) as idx2:
+        idx1.index_documents([{"id": "w1", "text": "writer one"}])
+        idx2.index_documents([{"id": "w2", "text": "writer two"}])
+        idx1.flush()
+        assert {r.id for r in idx2.search("writer", mode="lexical")} == {"w1", "w2"}
+
+    # 3. Index.open(conn=raw) must not prematurely commit a caller's active transaction.
+    raw = sqlite3.connect(":memory:")
+    try:
+        raw.execute("CREATE TABLE caller_t(x)")
+        raw.commit()
+        raw.execute("BEGIN")
+        raw.execute("INSERT INTO caller_t VALUES (1)")
+        with Index.open(conn=raw):
+            assert raw.in_transaction
+        raw.rollback()
+        assert raw.execute("SELECT COUNT(*) FROM caller_t").fetchone() == (0,)
+    finally:
+        raw.close()
+
+    # 4. update_metadata() must not mutate stored text_field or configured lang_field; text=None must not index "None".
+    with Index.open(tmp_path / "meta.db", languages=("en", "de")) as idx:
+        idx.index_documents([{"id": "d1", "body": "original", "text": "dummy", "lang": "en"}], text_field="body")
+        with pytest.raises(ValueError):
+            idx.update_metadata({"d1": {"body": "mutated"}})
+        with pytest.raises(ValueError):
+            idx.update_metadata({"d1": {"lang": "de"}}, text_field="body")
+        idx.index_documents([{"id": "d_none", "body": None}], text_field="body")
+        assert idx.search("none", mode="lexical") == []
+
+    # 5. Failed flush under warm_writer() must abort and release the writer lock cleanly.
+    fail = False
+
+    def flaky_tok(s: str):
+        if fail:
+            raise RuntimeError("tok boom")
+        return s.lower().split()
+
+    with Index.open(tmp_path / "warm.db", tokenizer=flaky_tok) as idx:
+        idx.index_documents([{"id": "d0", "text": "seed"}])
+        idx.flush()
+        with pytest.raises(RuntimeError, match="tok boom"):
+            with idx.warm_writer():
+                idx.index_documents([{"id": "d1", "text": "ok"}])
+                idx.search("ok")
+                fail = True
+                idx.index_documents([{"id": "d2", "text": "boom"}])
+        assert idx._lexical._writer is None
+
+    # 6. Search limit/rrf_k validation, empty-docs rerank, and non-NFC highlight must not crash.
+    with Index.open(":memory:") as idx:
+        idx.index_documents([{"id": "d1", "text": "alpha", "emb": [1.0, 0.0]}], store_int16_embeddings=False)
+        with pytest.raises(ValueError):
+            idx.search("alpha", query_embedding=[1.0, 0.0], mode="hybrid", top_k=-1)
+        with pytest.raises(ValueError):
+            idx.search("alpha", query_embedding=[1.0, 0.0], mode="hybrid", rrf_k=0)
+        idx.conn.execute("DELETE FROM documents")
+        idx.conn.commit()
+        assert idx.search("", query_embedding=[1.0, 0.0], mode="semantic", precision="binary", rerank="int16") == []
+
+        tricky = "\u0f73 hello " + unicodedata.normalize("NFD", "ééé")
+        idx.index_documents([{"id": "u", "text": tricky}])
+        assert "<b>hello</b>" in idx.highlight("hello")[0].highlight
