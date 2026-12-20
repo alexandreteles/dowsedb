@@ -344,6 +344,7 @@ class Index:
             id_field=id_field,
             text_field=text_field,
             embedding_field=embedding_field,
+            protect_lang=bool(self._lexical.config.languages),
         )
 
     # -- search --------------------------------------------------------------

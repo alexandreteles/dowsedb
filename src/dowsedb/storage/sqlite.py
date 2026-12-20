@@ -167,30 +167,30 @@ def table_exists(conn: sqlite3.Connection, name: str) -> bool:
 
 def create_tables(conn: sqlite3.Connection) -> None:
     """Initialize core documents, queries, version metadata, vector log, and vector metadata tables."""
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS documents "
-        "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
-        "text_field TEXT NOT NULL DEFAULT 'text', lang_field TEXT NOT NULL DEFAULT 'lang')"
-    )
-    doc_cols = {row[1] for row in conn.execute("PRAGMA table_info(documents)").fetchall()}
-    if "lang_field" not in doc_cols:
-        conn.execute("ALTER TABLE documents ADD COLUMN lang_field TEXT NOT NULL DEFAULT 'lang'")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS queries "
-        "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
-        "text_field TEXT NOT NULL DEFAULT 'text')"
-    )
-    conn.execute("CREATE TABLE IF NOT EXISTS dowse_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('index_id', ?)", (uuid.uuid4().hex,))
-    conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('lexical_version', '0')")
-    conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('vector_version', '0')")
-    conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('vector_log_floor', '0')")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS dowse_vector_log "
-        "(version INTEGER NOT NULL, rowid INTEGER NOT NULL, PRIMARY KEY (version, rowid))"
-    )
-    vectors.metadata(conn)
-    conn.commit()
+    with savepoint(conn):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS documents "
+            "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
+            "text_field TEXT NOT NULL DEFAULT 'text', lang_field TEXT NOT NULL DEFAULT 'lang')"
+        )
+        doc_cols = {row[1] for row in conn.execute("PRAGMA table_info(documents)").fetchall()}
+        if "lang_field" not in doc_cols:
+            conn.execute("ALTER TABLE documents ADD COLUMN lang_field TEXT NOT NULL DEFAULT 'lang'")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS queries "
+            "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
+            "text_field TEXT NOT NULL DEFAULT 'text')"
+        )
+        conn.execute("CREATE TABLE IF NOT EXISTS dowse_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('index_id', ?)", (uuid.uuid4().hex,))
+        conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('lexical_version', '0')")
+        conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('vector_version', '0')")
+        conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('vector_log_floor', '0')")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS dowse_vector_log "
+            "(version INTEGER NOT NULL, rowid INTEGER NOT NULL, PRIMARY KEY (version, rowid))"
+        )
+        vectors.metadata(conn)
 
 
 def lexical_config(conn) -> "str | None":
@@ -201,12 +201,12 @@ def lexical_config(conn) -> "str | None":
 
 
 def set_lexical_config(conn, config_json: str) -> None:
-    conn.execute(
-        "INSERT INTO dowse_meta (key, value) VALUES ('lexical_config', ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (config_json,),
-    )
-    conn.commit()
+    with savepoint(conn):
+        conn.execute(
+            "INSERT INTO dowse_meta (key, value) VALUES ('lexical_config', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (config_json,),
+        )
 
 
 def _has_lang_field_column(conn) -> bool:
@@ -310,6 +310,23 @@ def iter_document_texts(conn, decode_payload):
     for doc_id, payload, field in iter_cursor(cursor):
         value = decode_payload(payload).get(field)
         yield doc_id, "" if value is None else str(value), None
+
+
+def document_metadata_row(conn, doc_id: str, decode_payload) -> "tuple[dict, str, str]":
+    """Fetch ``(payload_dict, text_field, lang_field)`` for *doc_id*, raising ``KeyError`` if absent."""
+    if _has_lang_field_column(conn):
+        row = conn.execute(
+            "SELECT payload, text_field, lang_field FROM documents WHERE id = ?", (doc_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(doc_id)
+        return decode_payload(row[0]), row[1], row[2]
+    row = conn.execute(
+        "SELECT payload, text_field FROM documents WHERE id = ?", (doc_id,)
+    ).fetchone()
+    if row is None:
+        raise KeyError(doc_id)
+    return decode_payload(row[0]), row[1], ""
 
 
 def document_texts_for_ids(conn, doc_ids: "list[str]", decode_payload) -> "dict[str, tuple[dict, str, str | None]]":

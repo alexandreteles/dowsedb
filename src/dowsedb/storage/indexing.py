@@ -15,6 +15,7 @@ from ..search.precision import PRECISIONS
 from . import vectors as vector_storage
 from .sqlite import (
     bump_lexical_version,
+    document_metadata_row,
     record_vector_changes,
     rowids_for_ids,
     savepoint,
@@ -228,17 +229,29 @@ def update_metadata(
     id_field: str = "id",
     text_field: str = "text",
     embedding_field: str = "emb",
+    protect_lang: bool = False,
 ) -> None:
     """Patch top-level document fields in one transaction, preserving indexed text and vectors."""
     protected_fields = {id_field, text_field, embedding_field}
+    decode_payload = getattr(documents, "_decode", json.loads)
     changes_before = total_changes(conn)
     with savepoint(conn):
         for doc_id, patch in updates.items():
             if not isinstance(patch, Mapping) or protected_fields.intersection(patch):
                 raise ValueError("A metadata patch must be a mapping of non-indexed fields")
             doc_id = str(doc_id)
-            payload = documents[doc_id]
-            if id_field not in payload or str(payload[id_field]) != doc_id or text_field not in payload:
+            payload, stored_text_field, stored_lang_field = document_metadata_row(conn, doc_id, decode_payload)
+            row_protected = {stored_text_field}
+            if protect_lang and stored_lang_field:
+                row_protected.add(stored_lang_field)
+            if row_protected.intersection(patch):
+                raise ValueError("A metadata patch must be a mapping of non-indexed fields")
+            if (
+                stored_text_field != text_field
+                or id_field not in payload
+                or str(payload[id_field]) != doc_id
+                or text_field not in payload
+            ):
                 raise ValueError("Supply the ID and text fields used to index this document")
             payload.update(patch)
             conn.execute(

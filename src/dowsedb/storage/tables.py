@@ -146,7 +146,9 @@ def index_records(
         if not is_query and text_field not in row:
             raise KeyError(f"Missing text field: {text_field!r}")
         text = row.get(text_field)
-        if text is not None or not is_query:
+        if not is_query:
+            text = "" if text is None else str(text)
+        elif text is not None:
             text = str(text)
         doc_lang = None
         if not is_query and lang_field:
