@@ -307,6 +307,7 @@ class DeltaMatrix:
 @dataclass
 class _CacheEntry:
     stamp: tuple[int, int]
+    dim: int
     vector_version: int
     index_id: str
     base_version: "int | None"
@@ -368,18 +369,18 @@ class VectorStore:
     def get(self, conn, precision: str, dim: int):
         stamp = self._stamp(conn)
         entry = self._entries.get(precision)
-        if entry is not None and entry.stamp == stamp:
+        if entry is not None and entry.stamp == stamp and entry.dim == dim:
             return entry.matrix
 
         if self._dir is None:
             matrix = MATRIX_CLASSES[precision].read(conn, dim)
             return self._replace_entry(
-                precision, _CacheEntry(stamp, -1, "", None, matrix, matrix)
+                precision, _CacheEntry(stamp, dim, -1, "", None, matrix, matrix)
             )
 
         current_ver = sqlite_store.vector_version(conn)
         db_id = sqlite_store.index_id(conn)
-        if entry is not None and entry.vector_version == current_ver and entry.index_id == db_id:
+        if entry is not None and entry.vector_version == current_ver and entry.index_id == db_id and entry.dim == dim:
             entry.stamp = stamp
             return entry.matrix
 
@@ -390,45 +391,53 @@ class VectorStore:
                 entry is not None
                 and entry.base_version == disk_ver
                 and entry.index_id == db_id
+                and entry.dim == dim
                 and entry.base_matrix is not None
             )
-            base = entry.base_matrix if reuse_base else MATRIX_CLASSES[precision].open(disk_dir, dim)
-            if disk_ver == current_ver:
-                return self._replace_entry(
-                    precision, _CacheEntry(stamp, current_ver, db_id, disk_ver, base, base)
-                )
-            base_count = len(base.rows)
-            if base_count > 0 or self._readonly:
-                dirty = sqlite_store.vector_delta_rowids(conn, disk_ver, current_ver, _delta_limit(base_count))
-                if dirty is not None:
-                    delta, delta_ids = _read_delta_matrix(conn, precision, dim, dirty)
-                    wrapped = DeltaMatrix(
-                        base,
-                        delta,
-                        delta_ids,
-                        set(dirty),
-                        lower_is_better=(precision == "binary"),
-                        conn=conn,
-                    )
+            if reuse_base:
+                base = entry.base_matrix
+            else:
+                try:
+                    base = MATRIX_CLASSES[precision].open(disk_dir, dim)
+                except (OSError, ValueError):
+                    base = None
+            if base is not None:
+                if disk_ver == current_ver:
                     return self._replace_entry(
-                        precision, _CacheEntry(stamp, current_ver, db_id, disk_ver, base, wrapped)
+                        precision, _CacheEntry(stamp, dim, current_ver, db_id, disk_ver, base, base)
                     )
-            if not reuse_base:
-                _close_matrix(base)
+                base_count = len(base.rows)
+                if base_count > 0 or self._readonly:
+                    dirty = sqlite_store.vector_delta_rowids(conn, disk_ver, current_ver, _delta_limit(base_count))
+                    if dirty is not None:
+                        delta, delta_ids = _read_delta_matrix(conn, precision, dim, dirty)
+                        wrapped = DeltaMatrix(
+                            base,
+                            delta,
+                            delta_ids,
+                            set(dirty),
+                            lower_is_better=(precision == "binary"),
+                            conn=conn,
+                        )
+                        return self._replace_entry(
+                            precision, _CacheEntry(stamp, dim, current_ver, db_id, disk_ver, base, wrapped)
+                        )
+                if not reuse_base:
+                    _close_matrix(base)
 
         if self._readonly:
             matrix = MATRIX_CLASSES[precision].read(conn, dim)
             return self._replace_entry(
-                precision, _CacheEntry(stamp, current_ver, db_id, None, matrix, matrix)
+                precision, _CacheEntry(stamp, dim, current_ver, db_id, None, matrix, matrix)
             )
 
-        if entry is not None and entry.base_version == current_ver and entry.index_id != db_id:
+        if entry is not None and entry.base_version == current_ver and (entry.index_id != db_id or entry.dim != dim):
             self._entries.pop(precision, None)
             _close_matrix(entry.base_matrix)
         target = self._build_generation(conn, precision, dim, current_ver, db_id)
         base = MATRIX_CLASSES[precision].open(target, dim)
         result = self._replace_entry(
-            precision, _CacheEntry(stamp, current_ver, db_id, current_ver, base, base)
+            precision, _CacheEntry(stamp, dim, current_ver, db_id, current_ver, base, base)
         )
         _prune_old_generations(self._dir, precision, current_ver)
         return result
@@ -447,17 +456,17 @@ class VectorStore:
             if dim is None:
                 continue
             entry = self._entries.get(precision)
-            if entry is not None and entry.base_version == current_ver and entry.index_id != db_id:
+            if entry is not None and entry.base_version == current_ver and (entry.index_id != db_id or entry.dim != dim):
                 self._entries.pop(precision, None)
                 _close_matrix(entry.base_matrix)
                 entry = None
             target = self._build_generation(conn, precision, dim, current_ver, db_id)
-            if entry is not None and entry.base_version == current_ver and entry.index_id == db_id:
+            if entry is not None and entry.base_version == current_ver and entry.index_id == db_id and entry.dim == dim:
                 base = entry.base_matrix
             else:
                 base = MATRIX_CLASSES[precision].open(target, dim)
             self._replace_entry(
-                precision, _CacheEntry(stamp, current_ver, db_id, current_ver, base, base)
+                precision, _CacheEntry(stamp, dim, current_ver, db_id, current_ver, base, base)
             )
             _prune_old_generations(self._dir, precision, current_ver)
 

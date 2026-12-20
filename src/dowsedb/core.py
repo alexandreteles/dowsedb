@@ -307,20 +307,23 @@ class Index:
         """Commit any buffered Tantivy writes immediately."""
         self._check_writable()
         self._check_not_in_transaction("flush")
-        self._lexical.flush(self.conn, self._decode_payload)
+        with sqlite_store.savepoint(self.conn):
+            self._lexical.flush(self.conn, self._decode_payload, sync_if_behind=True)
 
     def optimize(self) -> None:
         """Merge Tantivy segments and compact memmapped vector sidecars (including IVF) to current version."""
         self._check_writable()
         self._check_not_in_transaction("optimize")
-        indexing.optimize_fts(self.conn, self._lexical, self._decode_payload)
-        self._vectors.optimize(self.conn)
+        with sqlite_store.savepoint(self.conn):
+            indexing.optimize_fts(self.conn, self._lexical, self._decode_payload)
+            self._vectors.optimize(self.conn)
 
     def optimize_fts(self) -> None:
         """Merge Tantivy index segments after bulk edits. Run on a writable index."""
         self._check_writable()
         self._check_not_in_transaction("optimize_fts")
-        indexing.optimize_fts(self.conn, self._lexical, self._decode_payload)
+        with sqlite_store.savepoint(self.conn):
+            indexing.optimize_fts(self.conn, self._lexical, self._decode_payload)
 
     def update_metadata(
         self,
@@ -457,7 +460,8 @@ class Index:
         if sync_fn is None:
             raise NotImplementedError("sync() is only supported on libsql connections")
         self._check_not_in_transaction("sync")
-        self._lexical.flush(self.conn, self._decode_payload)
+        with sqlite_store.savepoint(self.conn):
+            self._lexical.flush(self.conn, self._decode_payload, sync_if_behind=True)
         sync_fn()
         # In-process replica sync may not bump PRAGMA data_version on the same handle.
         self._vectors.clear()
