@@ -99,10 +99,14 @@ def _open_index(args: argparse.Namespace, *, attach_model: bool = True) -> Index
         languages=args.languages,
         **connect_kwargs,
     )
-    if args.sync_url:
-        index.sync()
-    if attach_model and getattr(args, "model", None):
-        index.add_model(SentenceEmbedding(model_name=args.model))
+    try:
+        if args.sync_url:
+            index.sync()
+        if attach_model and getattr(args, "model", None):
+            index.add_model(SentenceEmbedding(model_name=args.model))
+    except BaseException:
+        index.close()
+        raise
     return index
 
 

@@ -27,6 +27,25 @@ from .queries import (
 )
 
 
+def _validate_search_limits(
+    top_k: int,
+    rerank_depth: int,
+    candidate_limit: int,
+    rrf_k: int,
+    mode: str,
+    rerank_with: "str | None",
+) -> None:
+    if top_k < 0:
+        raise ValueError("top_k must be non-negative")
+    if rerank_with and rerank_depth < 0:
+        raise ValueError("rerank_depth must be non-negative")
+    if mode == "hybrid":
+        if candidate_limit < 0:
+            raise ValueError("candidate_limit must be non-negative")
+        if rrf_k < 1:
+            raise ValueError("rrf_k must be positive")
+
+
 def search_one(
     index,
     query: str,
@@ -48,6 +67,7 @@ def search_one(
     """Execute a single interactive search query against *index*."""
     rerank_with = normalize_rerank(rerank)
     nprobe = validate_nprobe(nprobe)
+    _validate_search_limits(top_k, rerank_depth, candidate_limit, rrf_k, mode, rerank_with)
     vectors = supplied_query_vectors(query_embedding, mode, rerank_with)
 
     if mode == "lexical":
@@ -112,6 +132,7 @@ def batch_search(
     nprobe = validate_nprobe(nprobe)
     if mode not in ("lexical", "semantic", "hybrid"):
         raise ValueError(f"Unknown mode {mode!r}; expected 'lexical', 'semantic', or 'hybrid'.")
+    _validate_search_limits(top_k, rerank_depth, candidate_limit, rrf_k, mode, rerank_with)
 
     resolved_precision = normalize_precision(precision) if mode in ("semantic", "hybrid") else None
     query_ids = resolve_query_ids(queries, index.queries)
@@ -233,6 +254,8 @@ def _load_batch_matrices(index, precision: str, rerank: "str | None"):
     if not rerank:
         return dim, matrix, None, None
     rerank_dim = require_vector_dim(index.conn, rerank)
+    if rerank_dim is None:
+        return None
     return dim, matrix, rerank_dim, index._matrix(rerank, rerank_dim)
 
 
@@ -379,6 +402,8 @@ def _semantic_rerank_committed(
     if dim is None:
         return []
     rerank_dim = require_vector_dim(index.conn, rerank)
+    if rerank_dim is None:
+        return []
     first_stage_blob = resolve_query_blob(precision, vectors, dim)
     rerank_blob = resolve_query_blob(rerank, vectors, rerank_dim)
     if not rerank_depth or not limit:

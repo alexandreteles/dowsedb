@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import unicodedata
 
 from ..models import SearchResult
 from ..storage import analyzers
@@ -168,8 +169,20 @@ def _prepare_markup(
     hits = searcher.search(parsed, limit).hits
     if not hits:
         return None
-    doc_ids = [searcher.doc(addr).get_first("id") for _, addr in hits]
+    ranked = [(searcher.doc(addr).get_first("id"), float(score)) for score, addr in hits]
+    ranked.sort(key=lambda item: (-item[1], item[0]))
+    doc_ids = [doc_id for doc_id, _ in ranked]
     return searcher, parsed, lexical_store.schema, doc_ids
+
+
+def _display_source_bytes(text: str, folded: str) -> tuple[bytes, bytes]:
+    display_bytes = text.encode("utf-8")
+    folded_bytes = folded.encode("utf-8")
+    # Preserve original accents (e.g. Greek tonos, Russian ё) only when NFC holds and
+    # UTF-8 byte lengths match, which guarantees identical per-character byte offsets.
+    if len(display_bytes) == len(folded_bytes) and (text == folded or unicodedata.is_normalized("NFC", text)):
+        return display_bytes, folded_bytes
+    return folded_bytes, folded_bytes
 
 
 def _merge_spans(spans: "list[tuple[int, int]]", max_len: int) -> "list[tuple[int, int]]":
@@ -336,10 +349,7 @@ def snippet(
             continue
         payload, text, doc_lang = docs[doc_id]
         folded = text if config.mode == "custom" else analyzers.fold_text(text)
-        display_bytes = text.encode("utf-8")
-        folded_bytes = folded.encode("utf-8")
-        # Preserve original accents (e.g. Greek tonos, Russian ё) whenever UTF-8 byte offsets match.
-        source_bytes = display_bytes if len(display_bytes) == len(folded_bytes) else folded_bytes
+        source_bytes, _ = _display_source_bytes(text, folded)
 
         best_snip = None
         best_count = -1
@@ -419,9 +429,7 @@ def highlight(
             continue
         payload, text, doc_lang = docs[doc_id]
         folded = text if config.mode == "custom" else analyzers.fold_text(text)
-        display_bytes = text.encode("utf-8")
-        folded_bytes = folded.encode("utf-8")
-        source_bytes = display_bytes if len(display_bytes) == len(folded_bytes) else folded_bytes
+        source_bytes, folded_bytes = _display_source_bytes(text, folded)
         all_spans: list[tuple[int, int]] = []
         for field in _doc_markup_fields(config, folded, doc_lang):
             gen = generators.get(field)
@@ -439,6 +447,8 @@ def highlight(
 
 
 def reciprocal_rank_fusion(lexical, semantic, rrf_k: int):
+    if rrf_k < 1:
+        raise ValueError("rrf_k must be positive")
     lexical_ranks = {doc_id: rank for rank, (doc_id, _) in enumerate(lexical, start=1)}
     semantic_ranks = {doc_id: rank for rank, (doc_id, _) in enumerate(semantic, start=1)}
     lexical_extra = dict(lexical)
@@ -474,6 +484,8 @@ def materialize_results(
     *,
     include_documents: bool = True,
 ) -> "list[SearchResult]":
+    if limit < 0:
+        raise ValueError("limit must be non-negative")
     hits = ranked[:limit]
     if not include_documents:
         return [SearchResult(id=doc_id, **extra) for doc_id, extra in hits]

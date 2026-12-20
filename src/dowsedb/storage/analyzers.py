@@ -394,6 +394,16 @@ def pre_tokenize(text: str, custom_fn: Callable) -> tantivy.PreTokenizedString:
 
     tokens: list[tantivy.Token] = []
     text_lower = text.lower()
+    lower_to_orig: "list[int] | None" = None
+    orig_to_lower: "list[int] | None" = None
+    if len(text_lower) != len(text):
+        lower_to_orig = []
+        orig_to_lower = [0] * (len(text) + 1)
+        for idx, ch in enumerate(text):
+            orig_to_lower[idx] = len(lower_to_orig)
+            lower_to_orig.extend([idx] * len(ch.lower()))
+        orig_to_lower[len(text)] = len(lower_to_orig)
+        lower_to_orig.append(len(text))
     char_cursor = 0
     byte_cursor = 0
 
@@ -418,11 +428,22 @@ def pre_tokenize(text: str, custom_fn: Callable) -> tantivy.PreTokenizedString:
             continue
         # Greedily locate UTF-8 byte offsets in O(N) for highlighting/snippets.
         found = text.find(tok_text, char_cursor)
+        match_end = found + len(tok_text) if found != -1 else -1
         if found == -1:
-            found = text_lower.find(tok_text.lower(), char_cursor)
+            tok_lower = tok_text.lower()
+            if lower_to_orig is None or orig_to_lower is None:
+                found = text_lower.find(tok_lower, char_cursor)
+                if found != -1:
+                    match_end = found + len(tok_lower)
+            else:
+                low_found = text_lower.find(tok_lower, orig_to_lower[char_cursor])
+                if low_found != -1:
+                    found = lower_to_orig[low_found]
+                    match_end = lower_to_orig[low_found + len(tok_lower)]
+                    if match_end == found and tok_lower:
+                        match_end = min(len(text), found + 1)
         if found != -1:
             byte_start = byte_cursor + len(text[char_cursor:found].encode("utf-8"))
-            match_end = found + len(tok_text)
             byte_end = byte_start + len(text[found:match_end].encode("utf-8"))
             char_cursor = match_end
             byte_cursor = byte_end
