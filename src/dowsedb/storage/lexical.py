@@ -105,6 +105,8 @@ class TantivyStore:
         self._synced_version: "int | None" = None
         self._last_stamp: "tuple[int, int] | None" = None
         self._needs_reload = False
+        self._uncommitted_read_depth = 0
+        self._uncommitted_snapshot: "tantivy.Index | None" = None
 
         self._pending_deletes: set[str] = set()
         self._pending_docs: dict[str, tuple[str, "str | None"]] = {}
@@ -154,7 +156,7 @@ class TantivyStore:
         for peer in list(peers or ()):
             if peer is self:
                 continue
-            if peer._pending_docs and peer._pending_conn is not None:
+            if peer._pending_docs and peer._pending_conn is not None and not peer._pending_conn.in_transaction:
                 peer.flush(peer._pending_conn, peer._pending_decode)
             peer._release_writer()
 
@@ -385,10 +387,47 @@ class TantivyStore:
         finally:
             self._warm_writer_depth -= 1
             if self._warm_writer_depth == 0:
-                if self._pending_docs:
+                if self._pending_docs and not conn.in_transaction:
                     self.flush(conn, decode_payload)
                 if not self._warm_writer_enabled:
                     self._release_writer()
+
+    @contextmanager
+    def uncommitted_read_scope(self):
+        """Scope an ephemeral in-memory lexical snapshot to one uncommitted read call."""
+        self._uncommitted_read_depth += 1
+        try:
+            yield
+        finally:
+            self._uncommitted_read_depth -= 1
+            if self._uncommitted_read_depth == 0:
+                self._uncommitted_snapshot = None
+
+    def _ensure_uncommitted_synced(self, conn, decode_payload) -> tantivy.Index:
+        """Serve uncommitted lexical reads without mutating disk sidecars or committed state."""
+        if self._uncommitted_snapshot is not None:
+            return self._uncommitted_snapshot
+        db_version, db_id = sqlite_store.lexical_version(conn), sqlite_store.index_id(conn)
+        if (
+            not self._pending_docs
+            and self._index is not None
+            and self._synced_version == db_version
+            and self._synced_id == db_id
+            and (self._dir is None or not self._index_on_disk or self._disk_aligned_at(db_version, db_id))
+        ):
+            if self._needs_reload:
+                self._index.reload()
+                self._needs_reload = False
+            return self._index
+        mem = analyzers.create_index(self.schema, self.config, self.custom_tokenizer)
+        _populate_from_sqlite(
+            mem, conn, decode_payload, self.config,
+            custom_tokenizer=self.custom_tokenizer, threads=self._threads, clear_existing=False, finalize=False,
+        )
+        mem.reload()
+        if self._uncommitted_read_depth > 0:
+            self._uncommitted_snapshot = mem
+        return mem
 
     def _ensure_readonly_synced(self, conn, decode_payload) -> tantivy.Index:
         stamp = sqlite_store.connection_stamp(conn)
@@ -421,10 +460,12 @@ class TantivyStore:
         self._mark_synced(db_version, db_id, stamp)
         return mem
 
-    def ensure_synced(self, conn, decode_payload) -> tantivy.Index:
-        """Guarantee Tantivy matches committed SQLite ``documents`` and reload reader lazily."""
+    def ensure_synced(self, conn, decode_payload, *, committed: bool = True) -> tantivy.Index:
+        """Guarantee Tantivy matches SQLite ``documents`` and reload reader lazily."""
         if self._readonly:
             return self._ensure_readonly_synced(conn, decode_payload)
+        if not committed:
+            return self._ensure_uncommitted_synced(conn, decode_payload)
         self._handoff_other_stores()
         if self._pending_docs:
             self.flush(conn, decode_payload)
@@ -476,12 +517,13 @@ class TantivyStore:
         self._last_stamp = sqlite_store.connection_stamp(conn)
 
     def close(self, conn=None, decode_payload=None) -> None:
-        if not self._readonly and self._pending_docs and conn is not None:
+        if not self._readonly and self._pending_docs and conn is not None and not conn.in_transaction:
             try:
                 self.flush(conn, decode_payload)
             except BaseException:
                 self._clear_pending()
                 raise
+        self._uncommitted_snapshot = None
         self._release_writer()
         self._index = None
         self._last_stamp = None

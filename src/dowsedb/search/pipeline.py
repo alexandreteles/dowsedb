@@ -55,6 +55,7 @@ def search_one(
         ranked = lexical_rank(
             index.conn, index._lexical, index._decode_payload, query,
             limit=base_limit, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language,
+            committed=index._committed_read,
         )
         if rerank_with:
             ranked = _rerank_vector_candidates(
@@ -69,6 +70,7 @@ def search_one(
         lexical = lexical_rank(
             index.conn, index._lexical, index._decode_payload, query,
             limit=candidate_limit, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language,
+            committed=index._committed_read,
         )
         semantic = _semantic_rank(
             index,
@@ -185,6 +187,7 @@ def _batch_rank_one(
         ranked = lexical_rank(
             index.conn, index._lexical, index._decode_payload, query_text,
             limit=base_limit, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language,
+            committed=index._committed_read,
         )
         if rerank_with:
             ranked = _rerank_vector_candidates(
@@ -194,6 +197,7 @@ def _batch_rank_one(
     lexical = lexical_rank(
         index.conn, index._lexical, index._decode_payload, query_text,
         limit=candidate_limit, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language,
+        committed=index._committed_read,
     )
     semantic = _semantic_rank(index, vectors=query_vectors, limit=candidate_limit, **dense_options)
     return reciprocal_rank_fusion(lexical, semantic, rrf_k)

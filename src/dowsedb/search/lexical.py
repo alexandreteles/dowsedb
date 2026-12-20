@@ -154,10 +154,11 @@ def _prepare_markup(
     limit: int,
     *,
     language: "str | None" = None,
+    committed: bool = True,
 ):
     if limit <= 0:
         return None
-    index = lexical_store.ensure_synced(conn, decode_payload)
+    index = lexical_store.ensure_synced(conn, decode_payload, committed=committed)
     parsed = _parse_query(index, lexical_store, query, raw=False, language=language)
     if parsed is None:
         return None
@@ -260,6 +261,7 @@ def lexical_rank(
     fuzzy: "bool | int" = False,
     prefix: bool = False,
     language: "str | None" = None,
+    committed: bool = True,
 ):
     # Validate options even when limit <= 0 so invalid values fail consistently.
     normalize_fuzzy(fuzzy)
@@ -267,7 +269,7 @@ def lexical_rank(
         raise ValueError("prefix must be a bool")
     if limit <= 0:
         return []
-    index = lexical_store.ensure_synced(conn, decode_payload)
+    index = lexical_store.ensure_synced(conn, decode_payload, committed=committed)
     parsed = _parse_query(index, lexical_store, query, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language)
     if parsed is None:
         return []
@@ -293,13 +295,14 @@ def snippet(
     limit: int = 20,
     *,
     language: "str | None" = None,
+    committed: bool = True,
 ) -> "list[SearchResult]":
     """Short fragments of matching documents with match markup, via Tantivy's ``SnippetGenerator``."""
     import tantivy
 
     from ..storage import sqlite as sqlite_store
 
-    prepared = _prepare_markup(conn, lexical_store, decode_payload, query, limit, language=language)
+    prepared = _prepare_markup(conn, lexical_store, decode_payload, query, limit, language=language, committed=committed)
     if prepared is None:
         return []
     searcher, parsed, schema, doc_ids = prepared
@@ -378,13 +381,14 @@ def highlight(
     limit: int = 20,
     *,
     language: "str | None" = None,
+    committed: bool = True,
 ) -> "list[SearchResult]":
     """Full document text with match markup."""
     import tantivy
 
     from ..storage import sqlite as sqlite_store
 
-    prepared = _prepare_markup(conn, lexical_store, decode_payload, query, limit, language=language)
+    prepared = _prepare_markup(conn, lexical_store, decode_payload, query, limit, language=language, committed=committed)
     if prepared is None:
         return []
     searcher, parsed, schema, doc_ids = prepared

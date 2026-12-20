@@ -126,7 +126,10 @@ def read_transaction(method):
     @wraps(method)
     def read(self, *args, **kwargs):
         if self.conn.in_transaction:
-            return method(self, *args, **kwargs)
+            if self._committed_read:
+                return method(self, *args, **kwargs)
+            with self._lexical.uncommitted_read_scope():
+                return method(self, *args, **kwargs)
         with savepoint(self.conn):
             self._committed_read = True
             try:

@@ -123,6 +123,10 @@ class Index:
         if self._readonly:
             raise sqlite3.OperationalError("attempt to write a readonly database")
 
+    def _check_not_in_transaction(self, action: str) -> None:
+        if self.conn.in_transaction:
+            raise sqlite3.OperationalError(f"Cannot {action} inside an active transaction")
+
     @classmethod
     def open(
         cls,
@@ -302,17 +306,20 @@ class Index:
     def flush(self) -> None:
         """Commit any buffered Tantivy writes immediately."""
         self._check_writable()
+        self._check_not_in_transaction("flush")
         self._lexical.flush(self.conn, self._decode_payload)
 
     def optimize(self) -> None:
         """Merge Tantivy segments and compact memmapped vector sidecars (including IVF) to current version."""
         self._check_writable()
+        self._check_not_in_transaction("optimize")
         indexing.optimize_fts(self.conn, self._lexical, self._decode_payload)
         self._vectors.optimize(self.conn)
 
     def optimize_fts(self) -> None:
         """Merge Tantivy index segments after bulk edits. Run on a writable index."""
         self._check_writable()
+        self._check_not_in_transaction("optimize_fts")
         indexing.optimize_fts(self.conn, self._lexical, self._decode_payload)
 
     def update_metadata(
@@ -397,6 +404,7 @@ class Index:
 
     # -- text extras: snippets / highlighting --------------------------------
 
+    @sqlite_store.read_transaction
     def snippet(
         self,
         query: str,
@@ -412,8 +420,10 @@ class Index:
         return lexical_search.snippet(
             self.conn, self._lexical, self._decode_payload, query,
             pre=pre, post=post, ellipsis=ellipsis, max_tokens=max_tokens, limit=limit, language=language,
+            committed=self._committed_read,
         )
 
+    @sqlite_store.read_transaction
     def highlight(
         self,
         query: str,
@@ -427,6 +437,7 @@ class Index:
         return lexical_search.highlight(
             self.conn, self._lexical, self._decode_payload, query,
             pre=pre, post=post, limit=limit, language=language,
+            committed=self._committed_read,
         )
 
     # -- internal hooks ------------------------------------------------------
@@ -444,6 +455,7 @@ class Index:
         sync_fn = getattr(self.conn, "sync", None)
         if sync_fn is None:
             raise NotImplementedError("sync() is only supported on libsql connections")
+        self._check_not_in_transaction("sync")
         self._lexical.flush(self.conn, self._decode_payload)
         sync_fn()
         # In-process replica sync may not bump PRAGMA data_version on the same handle.
