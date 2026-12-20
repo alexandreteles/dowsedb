@@ -78,30 +78,38 @@ def index_rows(
         peeked = next(records, _EOF)
         if peeked is _EOF:
             lexical_update = _write_batch(
-                conn, table, first_batch, precisions, text_field, stored_lang_field, model, in_batch=in_batch
+                conn, table, first_batch, precisions, text_field, stored_lang_field, model
             )
             if lexical_update is not None and lexical_store is not None:
                 if in_batch and batch_lexical_queue is not None:
                     batch_lexical_queue.append(lexical_update)
-                else:
+                elif not conn.in_transaction:
                     lexical_store.stage_batch(conn, decode_payload, *lexical_update)
             return
 
         records = chain((peeked,), records)
-        use_bulk = table == "documents" and lexical_store is not None and not in_batch
+        in_tx = in_batch or conn.in_transaction
+        use_bulk = table == "documents" and lexical_store is not None and not in_tx
         stream_ctx = lexical_store.bulk_session(conn, decode_payload) if use_bulk else nullcontext()
-        with stream_ctx as feed_lexical:
-            batch = first_batch
-            while batch:
-                lexical_update = _write_batch(
-                    conn, table, batch, precisions, text_field, stored_lang_field, model, in_batch=in_batch
-                )
-                if lexical_update is not None and lexical_store is not None:
-                    if in_batch and batch_lexical_queue is not None:
-                        batch_lexical_queue.append(lexical_update)
-                    elif feed_lexical is not None:
-                        feed_lexical(*lexical_update)
-                batch = dict(islice(records, batch_size))
+        call_tx = savepoint(conn) if in_tx else nullcontext()
+        queue_mark = len(batch_lexical_queue) if in_batch and batch_lexical_queue is not None else None
+        try:
+            with call_tx, stream_ctx as feed_lexical:
+                batch = first_batch
+                while batch:
+                    lexical_update = _write_batch(
+                        conn, table, batch, precisions, text_field, stored_lang_field, model
+                    )
+                    if lexical_update is not None and lexical_store is not None:
+                        if in_batch and batch_lexical_queue is not None:
+                            batch_lexical_queue.append(lexical_update)
+                        elif feed_lexical is not None:
+                            feed_lexical(*lexical_update)
+                    batch = dict(islice(records, batch_size))
+        except BaseException:
+            if queue_mark is not None and batch_lexical_queue is not None:
+                del batch_lexical_queue[queue_mark:]
+            raise
 
 
 def _write_batch(
@@ -112,8 +120,6 @@ def _write_batch(
     text_field: str,
     lang_field: str,
     model,
-    *,
-    in_batch: bool = False,
 ):
     payloads, texts, embeddings, pending = [], [], [], []
     for item_id, (payload, text, vector, doc_lang) in batch.items():
@@ -128,8 +134,7 @@ def _write_batch(
             pending.append((item_id, text))
     if pending:
         _encode_pending_texts(model, pending, embeddings, table == "queries")
-    txn = nullcontext() if in_batch else conn
-    with txn:
+    with savepoint(conn):
         id_rowids, existing = _flush_payloads(conn, table, payloads)
         if table == "queries":
             store_query_text_field(conn, text_field, batch)
@@ -240,4 +245,5 @@ def update_metadata(
                 "UPDATE documents SET payload=? WHERE id=?",
                 (json.dumps(payload, ensure_ascii=False), doc_id),
             )
-    vector_store.ignored_changes += total_changes(conn) - changes_before
+    if not conn.in_transaction:
+        vector_store.ignored_changes += total_changes(conn) - changes_before

@@ -273,21 +273,19 @@ class Index:
     def _batch_context(self):
         self._batch_depth += 1
         outermost = self._batch_depth == 1
+        queue_mark = len(self._batch_lexical_updates)
         try:
-            if outermost:
-                with self.conn:
-                    yield self
-            else:
+            with sqlite_store.savepoint(self.conn):
                 yield self
         except BaseException:
-            if outermost:
-                self._batch_lexical_updates.clear()
+            del self._batch_lexical_updates[queue_mark:]
             raise
         else:
             if outermost and self._batch_lexical_updates:
                 updates = list(self._batch_lexical_updates)
                 self._batch_lexical_updates.clear()
-                self._lexical.commit_batches(self.conn, self._decode_payload, updates)
+                if not self.conn.in_transaction:
+                    self._lexical.commit_batches(self.conn, self._decode_payload, updates)
         finally:
             self._batch_depth -= 1
 

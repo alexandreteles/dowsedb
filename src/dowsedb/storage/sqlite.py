@@ -6,6 +6,7 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from functools import wraps
+from itertools import count
 from pathlib import Path
 
 from . import vectors
@@ -13,6 +14,7 @@ from . import vectors
 BACKENDS = ("sqlite", "libsql")
 _LOG_BATCH_LIMIT = 2048
 _LOG_WINDOW_VERSIONS = 512
+_SAVEPOINT_SEQ = count(1)
 
 
 def is_memory_db(db_path: "str | Path | None") -> bool:
@@ -101,21 +103,22 @@ def chunks(values, size: int = 900):
 
 @contextmanager
 def savepoint(conn: sqlite3.Connection):
-    """Wrap writes or snapshot reads in a named SQLite savepoint."""
-    conn.execute("SAVEPOINT dowse_edit")
+    """Wrap writes or snapshot reads in a uniquely named SQLite savepoint."""
+    name = f"dowse_sp_{next(_SAVEPOINT_SEQ)}"
+    conn.execute(f"SAVEPOINT {name}")
     try:
         yield
     except BaseException:
         if conn.in_transaction:
             try:
-                conn.execute("ROLLBACK TO dowse_edit")
-                conn.execute("RELEASE dowse_edit")
+                conn.execute(f"ROLLBACK TO {name}")
+                conn.execute(f"RELEASE {name}")
             except (sqlite3.OperationalError, ValueError):
                 # libsql reports SQLite errors as ValueError.
                 pass
         raise
     else:
-        conn.execute("RELEASE dowse_edit")
+        conn.execute(f"RELEASE {name}")
 
 
 def read_transaction(method):
