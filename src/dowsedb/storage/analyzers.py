@@ -246,7 +246,7 @@ def resolve_lexical_config(
 
     config = LexicalConfig()
     if not readonly:
-        sqlite_store.set_lexical_config(conn, config.to_json())
+        sqlite_store.set_lexical_config(conn, config.to_json(), overwrite=False)
     return config, None
 
 

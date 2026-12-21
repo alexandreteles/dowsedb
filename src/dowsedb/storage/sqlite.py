@@ -12,6 +12,9 @@ from pathlib import Path
 from . import vectors
 
 BACKENDS = ("sqlite", "libsql")
+_REMOTE_SCHEMES = ("libsql://", "http://", "https://", "ws://", "wss://")
+_CORE_TABLES = ("documents", "queries", "dowse_meta", "dowse_vector_log", "dowse_vectors")
+_CORE_META_KEYS = ("index_id", "lexical_version", "vector_version", "vector_log_floor")
 _LOG_BATCH_LIMIT = 2048
 _LOG_WINDOW_VERSIONS = 512
 _SAVEPOINT_SEQ = count(1)
@@ -25,6 +28,13 @@ def is_memory_db(db_path: "str | Path | None") -> bool:
     return raw == ":memory:" or raw.startswith("file::memory:")
 
 
+def is_remote_db(db_path: "str | Path | None") -> bool:
+    """Return True when *db_path* is a remote libSQL URL rather than a local filesystem path."""
+    if db_path is None:
+        return False
+    return str(db_path).lower().startswith(_REMOTE_SCHEMES)
+
+
 def sidecar_root(db_path: "str | Path | None", cache_dir: "str | Path | None" = None) -> "Path | None":
     """Return the unified rebuildable sidecar directory (``<db>.dowse`` or *cache_dir*), or ``None``."""
     if is_memory_db(db_path):
@@ -33,7 +43,7 @@ def sidecar_root(db_path: "str | Path | None", cache_dir: "str | Path | None" = 
         return None
     if cache_dir is not None:
         return Path(cache_dir).resolve()
-    if db_path is None or not str(db_path):
+    if db_path is None or not str(db_path) or is_remote_db(db_path):
         return None
     return Path(f"{db_path}.dowse").resolve()
 
@@ -59,9 +69,30 @@ def connect(
                 "The 'libsql' backend requires the optional libsql package. "
                 "Install it with: pip install 'dowsedb[libsql]'"
             ) from exc
-        target = Path(db_path).resolve().as_uri() + "?mode=ro" if readonly else str(db_path)
+        if readonly and not is_remote_db(db_path):
+            target = Path(db_path).resolve().as_uri() + "?mode=ro"
+        else:
+            target = str(db_path)
         return libsql.connect(target, **connect_kwargs)
     raise ValueError(f"Unknown backend {backend!r}; expected one of {BACKENDS}")
+
+
+def is_closed_connection_error(exc: BaseException) -> bool:
+    """Return True when *exc* indicates an already-closed sqlite3 or libsql connection."""
+    if isinstance(exc, sqlite3.ProgrammingError):
+        msg = str(exc).lower()
+        return "closed" in msg or "same thread" in msg
+    return type(exc).__name__ == "PanicException" and type(exc).__module__ == "pyo3_runtime"
+
+
+def conn_in_transaction(conn) -> "bool | None":
+    """Return ``conn.in_transaction``, or ``None`` if *conn* is closed or unusable."""
+    try:
+        return bool(conn.in_transaction)
+    except BaseException as exc:
+        if is_closed_connection_error(exc):
+            return None
+        raise
 
 
 def configure_wal(conn) -> None:
@@ -165,16 +196,38 @@ def table_exists(conn: sqlite3.Connection, name: str) -> bool:
     ).fetchone() is not None
 
 
+def _schema_ready(conn) -> bool:
+    tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN (?,?,?,?,?)",
+            _CORE_TABLES,
+        ).fetchall()
+    }
+    if len(tables) != len(_CORE_TABLES) or not _has_lang_field_column(conn):
+        return False
+    meta_keys = {
+        row[0]
+        for row in conn.execute(
+            "SELECT key FROM dowse_meta WHERE key IN (?,?,?,?)",
+            _CORE_META_KEYS,
+        ).fetchall()
+    }
+    return len(meta_keys) == len(_CORE_META_KEYS)
+
+
 def create_tables(conn: sqlite3.Connection) -> None:
     """Initialize core documents, queries, version metadata, vector log, and vector metadata tables."""
+    if _schema_ready(conn):
+        return
+    need_lang_col = table_exists(conn, "documents") and not _has_lang_field_column(conn)
     with savepoint(conn):
         conn.execute(
             "CREATE TABLE IF NOT EXISTS documents "
             "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
             "text_field TEXT NOT NULL DEFAULT 'text', lang_field TEXT NOT NULL DEFAULT 'lang')"
         )
-        doc_cols = {row[1] for row in conn.execute("PRAGMA table_info(documents)").fetchall()}
-        if "lang_field" not in doc_cols:
+        if need_lang_col:
             conn.execute("ALTER TABLE documents ADD COLUMN lang_field TEXT NOT NULL DEFAULT 'lang'")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS queries "
@@ -200,13 +253,19 @@ def lexical_config(conn) -> "str | None":
     return row[0] if row is not None else None
 
 
-def set_lexical_config(conn, config_json: str) -> None:
+def set_lexical_config(conn, config_json: str, *, overwrite: bool = True) -> None:
     with savepoint(conn):
-        conn.execute(
-            "INSERT INTO dowse_meta (key, value) VALUES ('lexical_config', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (config_json,),
-        )
+        if overwrite:
+            conn.execute(
+                "INSERT INTO dowse_meta (key, value) VALUES ('lexical_config', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (config_json,),
+            )
+        else:
+            conn.execute(
+                "INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('lexical_config', ?)",
+                (config_json,),
+            )
 
 
 def _has_lang_field_column(conn) -> bool:

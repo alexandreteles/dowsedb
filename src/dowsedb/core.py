@@ -85,6 +85,9 @@ class Index:
             self.conn = sqlite_store.connect(self.db_path, backend=backend, readonly=readonly, **connect_kwargs)
             self._owns_conn = True
         self._readonly = readonly
+        self._closed = False
+        self._warm_writer = warm_writer
+        self._lexical_threads = lexical_threads
         self.cache_dir = cache_root
         self._model: "SentenceEmbedding | None" = None
         self._committed_read = False
@@ -465,6 +468,20 @@ class Index:
         sync_fn()
         # In-process replica sync may not bump PRAGMA data_version on the same handle.
         self._vectors.clear()
+        synced_raw = sqlite_store.lexical_config(self.conn)
+        if synced_raw is not None:
+            synced_cfg = lexical_analyzers.LexicalConfig.from_json(synced_raw)
+            if synced_cfg != self._lexical.config and synced_cfg.mode != "custom":
+                self._lexical.close()
+                self._lexical = lexical_store.TantivyStore(
+                    None if self.cache_dir is None else self.cache_dir / "tantivy",
+                    config=synced_cfg,
+                    readonly=self._readonly,
+                    warm_writer=self._warm_writer,
+                    threads=self._lexical_threads,
+                    index_id=sqlite_store.index_id(self.conn),
+                )
+                return
         self._lexical.invalidate()
 
     def close(self) -> None:
