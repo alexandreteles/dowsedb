@@ -485,8 +485,12 @@ class Index:
         self._lexical.invalidate()
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
-            self._lexical.close(self.conn, self._decode_payload)
+            if self._lexical is not None:
+                self._lexical.close(self.conn, self._decode_payload)
         finally:
             self._vectors.close()
             if self._owns_conn:

@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import os
 import shutil
-import sqlite3
+import threading
 import uuid
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import tantivy
@@ -23,9 +23,22 @@ _BULK_HEAP_PER_THREAD = 32_000_000
 _MAX_AUTO_THREADS = 8
 _PENDING_FLUSH_DOCS = 4096
 
-# Process-local registry so multiple writable Index handles on the same directory
-# flush pending writes / hand off warm writers cleanly without LockBusy.
+# Process-local registry and per-directory locks so multiple writable Index handles on the
+# same directory serialize writer access and hand off warm writers cleanly without LockBusy.
+_STORE_LOCK = threading.Lock()
 _LIVE_STORES: dict[Path, weakref.WeakSet["TantivyStore"]] = {}
+_DIR_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _dir_lock(directory: "Path | None"):
+    if directory is None:
+        return nullcontext()
+    with _STORE_LOCK:
+        lock = _DIR_LOCKS.get(directory)
+        if lock is None:
+            lock = threading.RLock()
+            _DIR_LOCKS[directory] = lock
+        return lock
 
 
 def _writer_config(doc_count: int, configured_threads: "int | None" = None, *, bulk: bool = False) -> tuple[int, int]:
@@ -108,6 +121,7 @@ class TantivyStore:
         self.custom_tokenizer = custom_tokenizer
         self.schema = analyzers.build_schema(self.config)
         self._dir = None if directory is None else directory.resolve()
+        self._lock = None if self._dir is None else _dir_lock(self._dir)
         self._readonly = readonly
         self._warm_writer_enabled = warm_writer
         self._warm_writer_depth = 0
@@ -134,7 +148,8 @@ class TantivyStore:
             self._synced_version = 0
         else:
             if not readonly:
-                _LIVE_STORES.setdefault(self._dir, weakref.WeakSet()).add(self)
+                with _STORE_LOCK:
+                    _LIVE_STORES.setdefault(self._dir, weakref.WeakSet()).add(self)
             if self._disk_meta_ready(self._index_id):
                 self._index = analyzers.open_index(self._dir, self.config, self.custom_tokenizer)
                 self._index_on_disk = True
@@ -152,6 +167,7 @@ class TantivyStore:
         self._pending_docs.clear()
         self._pending_conn = None
         self._pending_decode = None
+        self._pending_thread_id: "int | None" = None
 
     def _drain_pending(self):
         deletes = list(self._pending_deletes)
@@ -171,16 +187,30 @@ class TantivyStore:
             del writer
 
     def _handoff_other_stores(self) -> None:
-        peers = _LIVE_STORES.get(self._dir) if self._dir is not None else None
-        for peer in list(peers or ()):
+        if self._dir is None:
+            return
+        with _STORE_LOCK:
+            peers = list(_LIVE_STORES.get(self._dir) or ())
+        current_tid = threading.get_ident()
+        for peer in peers:
             if peer is self or peer._flushing:
                 continue
-            if (peer._pending_docs or peer._pending_needs_rebuild) and peer._pending_conn is not None:
-                try:
-                    if not peer._pending_conn.in_transaction:
-                        peer.flush(peer._pending_conn, peer._pending_decode)
-                except sqlite3.ProgrammingError:
+            if (
+                (peer._pending_docs or peer._pending_needs_rebuild)
+                and peer._pending_conn is not None
+                and peer._pending_thread_id == current_tid
+            ):
+                in_tx = sqlite_store.conn_in_transaction(peer._pending_conn)
+                if in_tx is None:
                     peer._clear_pending()
+                elif not in_tx:
+                    try:
+                        peer.flush(peer._pending_conn, peer._pending_decode)
+                    except BaseException as exc:
+                        if sqlite_store.is_closed_connection_error(exc):
+                            peer._clear_pending()
+                        else:
+                            raise
             peer._release_writer()
 
     def _read_disk_text(self, filename: str) -> "str | None":
@@ -245,19 +275,20 @@ class TantivyStore:
         return analyzers.create_index(self.schema, self.config, self.custom_tokenizer, path=self._dir), False
 
     def _rebuild_from_sqlite(self, conn, decode_payload, target_version: int, db_id: str) -> None:
-        self._handoff_other_stores()
-        self._release_writer(wait_merges=True)
-        self._clear_pending()
-        index, existing_index = self._open_for_rebuild()
-        _populate_from_sqlite(
-            index, conn, decode_payload, self.config, custom_tokenizer=self.custom_tokenizer,
-            threads=self._threads, clear_existing=existing_index, finalize=self._dir is not None,
-        )
-        self._index = index
-        self._index_on_disk = self._dir is not None
-        self._index_id = db_id
-        self._mark_synced(target_version, db_id, None, reload_needed=True)
-        self._write_disk_state(target_version, db_id)
+        with (self._lock or nullcontext()):
+            self._handoff_other_stores()
+            self._release_writer(wait_merges=True)
+            self._clear_pending()
+            index, existing_index = self._open_for_rebuild()
+            _populate_from_sqlite(
+                index, conn, decode_payload, self.config, custom_tokenizer=self.custom_tokenizer,
+                threads=self._threads, clear_existing=existing_index, finalize=self._dir is not None,
+            )
+            self._index = index
+            self._index_on_disk = self._dir is not None
+            self._index_id = db_id
+            self._mark_synced(target_version, db_id, None, reload_needed=True)
+            self._write_disk_state(target_version, db_id)
 
     def _disk_meta_ready(self, index_id: str) -> bool:
         return (
@@ -301,6 +332,7 @@ class TantivyStore:
             self._pending_needs_rebuild = True
             self._pending_conn = conn
             self._pending_decode = decode_payload
+            self._pending_thread_id = threading.get_ident()
             self._last_stamp = None
             self._needs_reload = True
             return
@@ -312,6 +344,7 @@ class TantivyStore:
             self._pending_docs[doc_id] = (text, doc_lang)
         self._pending_conn = conn
         self._pending_decode = decode_payload
+        self._pending_thread_id = threading.get_ident()
         self._last_stamp = None
         if auto_flush and len(self._pending_docs) >= _PENDING_FLUSH_DOCS:
             self.flush(conn, decode_payload)
@@ -322,76 +355,82 @@ class TantivyStore:
             return
         if not self._pending_docs and not self._pending_needs_rebuild and not sync_if_behind:
             return
-        self._flushing = True
-        try:
-            # Drain before handing off to peer stores so mutual flushes never recurse.
-            base_version, target_version, deletes, docs, needs_rebuild = self._drain_pending()
-            self._handoff_other_stores()
-            db_version, db_id = sqlite_store.lexical_version(conn), sqlite_store.index_id(conn)
-            if needs_rebuild:
-                self._rebuild_from_sqlite(conn, decode_payload, db_version, db_id)
+        with (self._lock or nullcontext()):
+            if self._flushing:
                 return
-            if not docs:
-                if self._dir is not None:
-                    if self._disk_aligned_at(db_version, db_id):
-                        return
-                    if db_version == 0 and self._index is None and not (self._dir / "meta.json").is_file():
-                        return
-                elif self._synced_version == db_version and self._synced_id == db_id:
-                    return
-                self._rebuild_from_sqlite(conn, decode_payload, db_version, db_id)
-                return
-            assert base_version is not None and target_version is not None
-            if self._dir is not None and db_version >= target_version and self._disk_aligned_at(db_version, db_id):
-                self._ensure_open(db_id)
-                self._mark_synced(db_version, db_id, self._last_stamp, reload_needed=True)
-                return
-            index = self._prepare_incremental_index(base_version, db_id)
-            if index is None:
-                self._rebuild_from_sqlite(conn, decode_payload, db_version, db_id)
-                return
-
-            heap, num_threads = _writer_config(len(docs), self._threads)
-            writer = self._writer
-            if writer is None or (num_threads > self._writer_threads and len(docs) >= 256):
-                self._release_writer()
-                writer = index.writer(heap_size=heap, num_threads=num_threads)
-                if self._keep_writer_alive:
-                    self._writer = writer
-                    self._writer_threads = num_threads
+            self._flushing = True
             try:
-                _write_docs(writer, deletes, docs, self.config, self.custom_tokenizer)
-                writer.commit()
-            except BaseException:
-                if writer is self._writer:
-                    self._writer = None
-                    self._writer_threads = 0
-                _abort_writer(writer)
-                self._last_stamp = None
-                raise
-            finally:
-                if writer is not self._writer:
-                    del writer
+                # Drain before handing off to peer stores so mutual flushes never recurse.
+                base_version, target_version, deletes, docs, needs_rebuild = self._drain_pending()
+                self._handoff_other_stores()
+                db_version, db_id = sqlite_store.lexical_version(conn), sqlite_store.index_id(conn)
+                if needs_rebuild:
+                    self._rebuild_from_sqlite(conn, decode_payload, db_version, db_id)
+                    return
+                if not docs:
+                    if self._dir is not None:
+                        if self._disk_aligned_at(db_version, db_id):
+                            return
+                        if db_version == 0 and self._index is None and not (self._dir / "meta.json").is_file():
+                            return
+                    elif self._synced_version == db_version and self._synced_id == db_id:
+                        return
+                    self._rebuild_from_sqlite(conn, decode_payload, db_version, db_id)
+                    return
+                assert base_version is not None and target_version is not None
+                if self._dir is not None and db_version >= target_version and self._disk_aligned_at(db_version, db_id):
+                    self._ensure_open(db_id)
+                    self._mark_synced(db_version, db_id, self._last_stamp, reload_needed=True)
+                    return
+                index = self._prepare_incremental_index(base_version, db_id)
+                if index is None:
+                    self._rebuild_from_sqlite(conn, decode_payload, db_version, db_id)
+                    return
 
-            self._mark_synced(target_version, db_id, self._last_stamp, reload_needed=True)
-            self._write_disk_state(target_version, db_id)
-        finally:
-            self._flushing = False
+                heap, num_threads = _writer_config(len(docs), self._threads)
+                writer = self._writer
+                if writer is None or (num_threads > self._writer_threads and len(docs) >= 256):
+                    self._release_writer()
+                    writer = index.writer(heap_size=heap, num_threads=num_threads)
+                    if self._keep_writer_alive:
+                        self._writer = writer
+                        self._writer_threads = num_threads
+                try:
+                    _write_docs(writer, deletes, docs, self.config, self.custom_tokenizer)
+                    writer.commit()
+                except BaseException:
+                    if writer is self._writer:
+                        self._writer = None
+                        self._writer_threads = 0
+                    _abort_writer(writer)
+                    self._last_stamp = None
+                    raise
+                finally:
+                    if writer is not self._writer:
+                        del writer
+
+                self._mark_synced(target_version, db_id, self._last_stamp, reload_needed=True)
+                self._write_disk_state(target_version, db_id)
+            finally:
+                self._flushing = False
 
     @contextmanager
     def bulk_session(self, conn, decode_payload):
         """Stream multiple committed SQLite batches into one parallel Tantivy writer and single commit."""
-        writer, target_version, needs_rebuild = None, None, False
+        writer, target_version, needs_rebuild, lock_held = None, None, False, False
         db_id = sqlite_store.index_id(conn)
 
         def feed(existing_ids, text_batch, prev_version: int, new_version: int) -> None:
-            nonlocal writer, target_version, needs_rebuild
+            nonlocal writer, target_version, needs_rebuild, lock_held
             if not text_batch:
                 return
             if needs_rebuild:
                 target_version = new_version
                 return
             if writer is None:
+                if not lock_held and self._lock is not None:
+                    self._lock.acquire()
+                    lock_held = True
                 self._handoff_other_stores()
                 prior_deletes, prior_docs, base_version = [], [], prev_version
                 if self._pending_docs or self._pending_needs_rebuild:
@@ -417,20 +456,25 @@ class TantivyStore:
             target_version = new_version
 
         try:
-            yield feed
-        except BaseException:
-            if writer is not None:
-                _abort_writer(writer)
-            raise
-        if needs_rebuild:
-            self._rebuild_from_sqlite(conn, decode_payload, sqlite_store.lexical_version(conn), db_id)
-        elif writer is not None and target_version is not None:
             try:
-                writer.commit()
-            finally:
-                del writer
-            self._mark_synced(target_version, db_id, None, reload_needed=True)
-            self._write_disk_state(target_version, db_id)
+                yield feed
+            except BaseException:
+                if writer is not None:
+                    _abort_writer(writer)
+                    writer = None
+                raise
+            if needs_rebuild:
+                self._rebuild_from_sqlite(conn, decode_payload, sqlite_store.lexical_version(conn), db_id)
+            elif writer is not None and target_version is not None:
+                try:
+                    writer.commit()
+                finally:
+                    del writer
+                self._mark_synced(target_version, db_id, None, reload_needed=True)
+                self._write_disk_state(target_version, db_id)
+        finally:
+            if lock_held and self._lock is not None:
+                self._lock.release()
 
     def commit_batches(self, conn, decode_payload, updates) -> None:
         """Commit queued ``Index.batch()`` lexical updates in one Tantivy commit."""
@@ -458,11 +502,15 @@ class TantivyStore:
             self._warm_writer_depth -= 1
             if self._warm_writer_depth == 0:
                 try:
-                    if (self._pending_docs or self._pending_needs_rebuild) and not conn.in_transaction:
+                    if (
+                        (self._pending_docs or self._pending_needs_rebuild)
+                        and sqlite_store.conn_in_transaction(conn) is False
+                    ):
                         self.flush(conn, decode_payload)
                 finally:
                     if not self._warm_writer_enabled:
-                        self._release_writer()
+                        with (self._lock or nullcontext()):
+                            self._release_writer()
 
     @contextmanager
     def uncommitted_read_scope(self):
@@ -539,37 +587,38 @@ class TantivyStore:
             return self._ensure_readonly_synced(conn, decode_payload)
         if not committed:
             return self._ensure_uncommitted_synced(conn, decode_payload)
-        self._handoff_other_stores()
-        if self._pending_docs or self._pending_needs_rebuild:
-            self.flush(conn, decode_payload)
-        stamp = sqlite_store.connection_stamp(conn)
-        if self._index is not None and self._last_stamp == stamp:
+        with (self._lock or nullcontext()):
+            self._handoff_other_stores()
+            if self._pending_docs or self._pending_needs_rebuild:
+                self.flush(conn, decode_payload)
+            stamp = sqlite_store.connection_stamp(conn)
+            if self._index is not None and self._last_stamp == stamp:
+                if self._needs_reload:
+                    self._index.reload()
+                    self._needs_reload = False
+                return self._index
+            db_version, db_id = sqlite_store.lexical_version(conn), sqlite_store.index_id(conn)
+            if self._dir is not None:
+                if self._disk_aligned_at(db_version, db_id):
+                    index = self._ensure_open(db_id)
+                    if self._synced_version != db_version or self._synced_id != db_id or self._needs_reload:
+                        index.reload()
+                    self._mark_synced(db_version, db_id, stamp)
+                    return index
+                if db_version == 0 and self._index is None and not (self._dir / "meta.json").is_file():
+                    index = self._ensure_open(db_id)
+                    self._write_disk_state(0, db_id)
+                    self._mark_synced(0, db_id, stamp)
+                    return index
+                self._rebuild_from_sqlite(conn, decode_payload, db_version, db_id)
+            elif self._synced_version != db_version or self._synced_id != db_id:
+                self._rebuild_from_sqlite(conn, decode_payload, db_version, db_id)
+            assert self._index is not None
             if self._needs_reload:
                 self._index.reload()
                 self._needs_reload = False
+            self._last_stamp = stamp
             return self._index
-        db_version, db_id = sqlite_store.lexical_version(conn), sqlite_store.index_id(conn)
-        if self._dir is not None:
-            if self._disk_aligned_at(db_version, db_id):
-                index = self._ensure_open(db_id)
-                if self._synced_version != db_version or self._synced_id != db_id or self._needs_reload:
-                    index.reload()
-                self._mark_synced(db_version, db_id, stamp)
-                return index
-            if db_version == 0 and self._index is None and not (self._dir / "meta.json").is_file():
-                index = self._ensure_open(db_id)
-                self._write_disk_state(0, db_id)
-                self._mark_synced(0, db_id, stamp)
-                return index
-            self._rebuild_from_sqlite(conn, decode_payload, db_version, db_id)
-        elif self._synced_version != db_version or self._synced_id != db_id:
-            self._rebuild_from_sqlite(conn, decode_payload, db_version, db_id)
-        assert self._index is not None
-        if self._needs_reload:
-            self._index.reload()
-            self._needs_reload = False
-        self._last_stamp = stamp
-        return self._index
 
     def invalidate(self) -> None:
         """Force the next read to re-check SQLite's lexical version (e.g. after replica sync)."""
@@ -578,33 +627,35 @@ class TantivyStore:
 
     def optimize(self, conn, decode_payload) -> None:
         """Flush pending writes, wait for segment merges, and remove obsolete segment files."""
-        index = self.ensure_synced(conn, decode_payload)
-        self._release_writer()
-        writer = index.writer(heap_size=_MIN_HEAP_PER_THREAD, num_threads=1)
-        try:
-            writer.garbage_collect_files()
-            writer.wait_merging_threads()
-        finally:
-            del writer
-        self._needs_reload = True
+        with (self._lock or nullcontext()):
+            index = self.ensure_synced(conn, decode_payload)
+            self._release_writer()
+            writer = index.writer(heap_size=_MIN_HEAP_PER_THREAD, num_threads=1)
+            try:
+                writer.garbage_collect_files()
+                writer.wait_merging_threads()
+            finally:
+                del writer
+            self._needs_reload = True
 
     def close(self, conn=None, decode_payload=None) -> None:
-        if (
-            not self._readonly
-            and (self._pending_docs or self._pending_needs_rebuild)
-            and conn is not None
-            and not conn.in_transaction
-        ):
+        with (self._lock or nullcontext()):
             try:
-                self.flush(conn, decode_payload)
-            except BaseException:
+                if not self._readonly and (self._pending_docs or self._pending_needs_rebuild) and conn is not None:
+                    if sqlite_store.conn_in_transaction(conn) is False:
+                        try:
+                            self.flush(conn, decode_payload)
+                        except BaseException as exc:
+                            if not sqlite_store.is_closed_connection_error(exc):
+                                raise
+            finally:
                 self._clear_pending()
-                raise
-        self._uncommitted_snapshot = None
-        self._release_writer()
-        self._index = None
-        self._last_stamp = None
-        if self._dir is not None:
-            peers = _LIVE_STORES.get(self._dir)
-            if peers is not None:
-                peers.discard(self)
+                self._uncommitted_snapshot = None
+                self._release_writer()
+                self._index = None
+                self._last_stamp = None
+                if self._dir is not None:
+                    with _STORE_LOCK:
+                        peers = _LIVE_STORES.get(self._dir)
+                        if peers is not None:
+                            peers.discard(self)
