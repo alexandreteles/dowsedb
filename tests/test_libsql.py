@@ -26,8 +26,14 @@ def _sample_docs() -> list[dict]:
 
 
 def test_backend_validation_and_missing_libsql(tmp_path, monkeypatch):
+    from dowsedb.storage import sqlite as sqlite_store
+
     with pytest.raises(ValueError, match="Unknown backend"):
         Index.open(tmp_path / "bad.db", backend="unknown")
+
+    assert sqlite_store.sidecar_root("libsql://demo.turso.io") is None
+    assert sqlite_store.sidecar_root("https://demo.turso.io") is None
+    assert sqlite_store.sidecar_root("libsql://demo.turso.io", tmp_path / "cache") == (tmp_path / "cache").resolve()
 
     monkeypatch.setitem(sys.modules, "libsql", None)
     with pytest.raises(ImportError, match=r"dowsedb\[libsql\]"):
@@ -192,3 +198,59 @@ def test_libsql_injected_connection_and_cli(tmp_path, capsys):
     assert cli.main(["search", "replica", "--db", str(cli_db), "--backend", "libsql"]) == 0
     results = json.loads(capsys.readouterr().out)
     assert results and results[0]["id"] == "d1"
+
+
+def test_libsql_closed_conn_atomicity_and_concurrent_writers(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    libsql = pytest.importorskip("libsql")
+
+    # 1. Batch atomicity and uncommitted reads work identically on libsql.
+    db_path = tmp_path / "lib_atomic.db"
+    with Index.open(db_path, backend="libsql", wal=True) as idx:
+        idx.index_documents([{"id": "x", "text": "baseline", "emb": _vec(0)}])
+        with pytest.raises(RuntimeError):
+            with idx.batch():
+                idx.update_metadata({"x": {"reviewed": True}})
+                idx.index_documents([{"id": "y", "text": "ghost token", "emb": _vec(1)}])
+                assert [r.id for r in idx.search("ghost", mode="lexical")] == ["y"]
+                raise RuntimeError("abort")
+        assert "reviewed" not in idx.documents["x"]
+        assert "y" not in idx.documents
+        assert idx.search("ghost", mode="lexical") == []
+
+    # 2. Closed libsql handles (double close, caller-closed conn, peer handoff) must not Rust-panic.
+    dc_path = tmp_path / "lib_dc.db"
+    with Index.open(dc_path, backend="libsql") as idx:
+        idx.index_documents([{"id": "d0", "text": "pending"}])
+        idx.conn.execute("BEGIN")
+        idx.close()
+
+    closed_path = tmp_path / "lib_closed.db"
+    raw = libsql.connect(str(closed_path))
+    idx1 = Index.open(closed_path, conn=raw)
+    idx1.index_documents([{"id": "d1", "text": "from closed raw"}])
+    raw.close()
+    with Index.open(closed_path, backend="libsql") as idx2:
+        assert [r.id for r in idx2.search("closed raw", mode="lexical")] == ["d1"]
+    idx1.close()
+
+    # 3. Concurrent multi-threaded WAL writers on libsql must not panic or hit LockBusy.
+    conc_path = tmp_path / "lib_conc.db"
+    with Index.open(conc_path, backend="libsql", wal=True) as init:
+        init.index_documents([{"id": "seed", "text": "seed", "emb": _vec(0)}])
+
+    def _worker(prefix: str):
+        with Index.open(conc_path, backend="libsql", wal=True) as w:
+            for i in range(6):
+                w.index_documents([{"id": f"{prefix}_{i}", "text": f"{prefix} doc {i}", "emb": _vec(i)}])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_worker, "a")
+        f2 = pool.submit(_worker, "b")
+        f1.result()
+        f2.result()
+
+    with Index.open(conc_path, backend="libsql", wal=True) as verify:
+        assert len(verify.documents) == 13
+        assert verify.search("b doc 5", mode="lexical")[0].id == "b_5"

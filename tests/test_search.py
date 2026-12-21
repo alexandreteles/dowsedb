@@ -796,3 +796,25 @@ def test_catastrophic_sidecar_transaction_and_search_guards(tmp_path):
         tricky = "\u0f73 hello " + unicodedata.normalize("NFD", "ééé")
         idx.index_documents([{"id": "u", "text": tricky}])
         assert "<b>hello</b>" in idx.highlight("hello")[0].highlight
+
+    # 7. Concurrent multi-threaded WAL writers must open and flush without database-locked or LockBusy.
+    from concurrent.futures import ThreadPoolExecutor
+
+    conc_db = tmp_path / "conc_writers.db"
+    with Index.open(conc_db, wal=True) as init:
+        init.index_documents([{"id": "seed", "text": "seed"}])
+
+    def _sqlite_writer(prefix: str):
+        with Index.open(conc_db, wal=True) as w:
+            for i in range(6):
+                w.index_documents([{"id": f"{prefix}_{i}", "text": f"{prefix} item {i}"}])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_sqlite_writer, "t1")
+        f2 = pool.submit(_sqlite_writer, "t2")
+        f1.result()
+        f2.result()
+
+    with Index.open(conc_db, wal=True) as verify:
+        assert len(verify.documents) == 13
+        assert verify.search("t2 item 5", mode="lexical")[0].id == "t2_5"
