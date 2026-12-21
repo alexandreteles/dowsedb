@@ -282,7 +282,7 @@ class Index:
         outermost = self._batch_depth == 1
         queue_mark = len(self._batch_lexical_updates)
         try:
-            with sqlite_store.savepoint(self.conn):
+            with sqlite_store.savepoint(self.conn, immediate=True):
                 yield self
         except BaseException:
             del self._batch_lexical_updates[queue_mark:]

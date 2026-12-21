@@ -135,7 +135,7 @@ def _write_batch(
             pending.append((item_id, text))
     if pending:
         _encode_pending_texts(model, pending, embeddings, table == "queries")
-    with savepoint(conn):
+    with savepoint(conn, immediate=True):
         id_rowids, existing = _flush_payloads(conn, table, payloads)
         if table == "queries":
             store_query_text_field(conn, text_field, batch)
@@ -235,7 +235,7 @@ def update_metadata(
     protected_fields = {id_field, text_field, embedding_field}
     decode_payload = getattr(documents, "_decode", json.loads)
     changes_before = total_changes(conn)
-    with savepoint(conn):
+    with savepoint(conn, immediate=True):
         for doc_id, patch in updates.items():
             if not isinstance(patch, Mapping) or protected_fields.intersection(patch):
                 raise ValueError("A metadata patch must be a mapping of non-indexed fields")

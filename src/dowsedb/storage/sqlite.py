@@ -97,7 +97,9 @@ def conn_in_transaction(conn) -> "bool | None":
 
 def configure_wal(conn) -> None:
     """Enable WAL journaling and ``synchronous=NORMAL`` for faster concurrent writes."""
-    conn.execute("PRAGMA journal_mode=WAL")
+    mode = conn.execute("PRAGMA journal_mode").fetchone()
+    if mode is None or str(mode[0]).lower() != "wal":
+        conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
 
 
@@ -133,8 +135,28 @@ def chunks(values, size: int = 900):
 
 
 @contextmanager
-def savepoint(conn: sqlite3.Connection):
-    """Wrap writes or snapshot reads in a uniquely named SQLite savepoint."""
+def savepoint(conn: sqlite3.Connection, *, immediate: bool = False):
+    """Wrap writes or snapshot reads in a transaction or nested SQLite savepoint.
+
+    When *immediate* is True and *conn* is not already in a transaction, uses
+    ``BEGIN IMMEDIATE`` so concurrent writers wait via ``busy_timeout`` instead
+    of failing with ``SQLITE_BUSY_SNAPSHOT`` on read-to-write lock upgrades.
+    """
+    if immediate and not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            if conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except (sqlite3.OperationalError, ValueError):
+                    pass
+            raise
+        else:
+            conn.execute("COMMIT")
+        return
+
     name = f"dowse_sp_{next(_SAVEPOINT_SEQ)}"
     conn.execute(f"SAVEPOINT {name}")
     try:
@@ -221,7 +243,7 @@ def create_tables(conn: sqlite3.Connection) -> None:
     if _schema_ready(conn):
         return
     need_lang_col = table_exists(conn, "documents") and not _has_lang_field_column(conn)
-    with savepoint(conn):
+    with savepoint(conn, immediate=True):
         conn.execute(
             "CREATE TABLE IF NOT EXISTS documents "
             "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
@@ -254,7 +276,7 @@ def lexical_config(conn) -> "str | None":
 
 
 def set_lexical_config(conn, config_json: str, *, overwrite: bool = True) -> None:
-    with savepoint(conn):
+    with savepoint(conn, immediate=True):
         if overwrite:
             conn.execute(
                 "INSERT INTO dowse_meta (key, value) VALUES ('lexical_config', ?) "
