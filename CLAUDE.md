@@ -15,13 +15,15 @@ uv run pytest tests/test_search.py::test_hybrid_search_combines_lexical_and_sema
 uv run pytest -k "semantic and rerank"
 uv run python -m dowsedb.cli --help      # CLI without reinstalling
 
-python -m build && twine check --strict dist/*   # what CI's build job runs
+uv build && twine check --strict dist/*          # what CI's build job runs
 docker build -t dowsedb .                          # add --build-arg EXTRAS=all for dense search
 ```
 
-CI (`.github/workflows/ci.yml`) installs the **built package**, not the source tree (`pip install ".[eval,test]"`), across Python 3.11–3.15 on Linux/macOS/Windows (defaulting to Python 3.15 via `.python-version`). Two consequences: code must stay 3.11-compatible (`from __future__ import annotations` everywhere), and anything the package needs at runtime must be declared in `pyproject.toml`/`MANIFEST.in`, not merely present in the repo.
+CI (`.github/workflows/ci.yml`) installs the **built package**, not the source tree (`uv pip install --no-deps .` after the guarded dependencies), across Python 3.11–3.15 on Linux/macOS/Windows (defaulting to Python 3.15 via `.python-version`). Two consequences: code must stay 3.11-compatible (`from __future__ import annotations` everywhere), and anything the package needs at runtime must be declared in `pyproject.toml`/`MANIFEST.in`, not merely present in the repo.
 
-Releases are tag-driven (`v*` → PyPI via trusted publishing); the workflow hard-fails if the tag doesn't match `project.version` in `pyproject.toml`, so bump the version in the same commit you tag.
+Nothing is published to PyPI. Releases are automated by semantic-release (`.releaserc.json`) from Conventional Commits on `main`: `fix:`/`perf:` → patch, `feat:` → minor, `BREAKING CHANGE` → major. Do not bump `project.version` or push tags by hand; the release job rewrites `pyproject.toml`, commits `chore(release): X.Y.Z [skip ci]`, tags `vX.Y.Z`, and creates the GitHub release.
+
+Every dependency CI installs passes the PMG gate (`.github/workflows/pmg.yml`: malware blocking, paranoid mode, two-day cooldown). The gate resolves hash-pinned requirements per test target and downloads the wheels on Linux; test and build jobs install them offline (`--no-index --require-hashes`). Add a new test target in the `plan` job of `pmg.yml`, which is the single source of the CI matrix. `build.yml` builds the wheel and sdist, writes SHA-256 checksums, and, for releases, attests build provenance and a CycloneDX SBOM; the release job verifies those attestations before publishing.
 
 ## Architecture
 

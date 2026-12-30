@@ -1,70 +1,183 @@
 name: CI
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
-  pull_request:
-  workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
+  version:
+    name: Compute release version
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      release: ${{ steps.semantic.outputs.new_release_published }}
+      version: ${{ steps.semantic.outputs.new_release_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Determine next version
+        id: semantic
+        uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6
+        with:
+          dry_run: true
+          semantic_version: 25.0.9
+          extra_plugins: |
+            @semantic-release/exec@7.1.0
+            @semantic-release/git@11.0.1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  dependencies:
+    name: PMG dependency gate
+    needs: version
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name == 'pull_request' || needs.version.outputs.release == 'true')
+    uses: ./.github/workflows/pmg.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
   test:
-    name: ${{ matrix.os }} / py${{ matrix.python }}
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash # uniform quoting across the Windows/macOS/Linux runners
+    name: Test ${{ matrix.target.id }}
+    needs: [version, dependencies]
+    if: >-
+      always() && !cancelled() && needs.dependencies.result == 'success' &&
+      (github.event_name == 'pull_request' || needs.version.outputs.release == 'true')
+    runs-on: ${{ matrix.target.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, python: "3.11" }
-          - { os: ubuntu-latest, python: "3.12" }
-          - { os: ubuntu-latest, python: "3.13" }
-          - { os: ubuntu-latest, python: "3.14", extras: "eval,test,libsql" }
-          - { os: ubuntu-latest, python: "3.15" }
-          - { os: macos-latest, python: "3.11", extras: "eval,test,libsql" }
-          - { os: macos-latest, python: "3.15" }
-          - { os: windows-latest, python: "3.11", extras: "eval,test,libsql" }
-          # faiss-cpu 1.16.x currently publishes Windows wheels up to cp314.
-          - { os: windows-latest, python: "3.14" }
+        target: ${{ fromJSON(needs.dependencies.outputs.targets) }}
+    defaults:
+      run:
+        shell: bash # uniform quoting across the Windows/macOS/Linux runners
+    env:
+      PYTHON_VERSION: ${{ matrix.target.python }}
+      UV_OFFLINE: "true"
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: astral-sh/setup-uv@v10.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: ${{ matrix.python }}
-          enable-cache: true
-
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: python-dependencies-${{ matrix.target.id }}
+      - name: Extract guarded dependencies
+        run: mkdir guarded && tar -xzf python-dependencies.tar.gz -C guarded
       - name: Install dowsedb
         run: |
-          uv python install "${{ matrix.python }}"
-          uv venv --python "${{ matrix.python }}" --python-preference only-managed
-          uv pip install ".[${{ matrix.extras || 'eval,test' }}]"
-
+          # Python itself comes from GitHub, not from a package registry.
+          UV_OFFLINE=false uv python install "$PYTHON_VERSION"
+          uv venv --python "$PYTHON_VERSION" --python-preference only-managed
+          uv pip install --no-index --find-links guarded/wheelhouse --require-hashes -r guarded/requirements.txt
+          # Install the built package, not the source tree.
+          uv pip install --no-index --no-deps --no-build-isolation .
       - name: Run tests
         run: uv run --no-project --python .venv pytest -q
 
   build:
-    name: Build distributions
-    runs-on: ubuntu-latest
+    name: Build
+    needs: [version, dependencies, test]
+    if: >-
+      always() && !cancelled() && needs.dependencies.result == 'success' &&
+      needs.test.result == 'success' &&
+      (github.event_name == 'pull_request' || needs.version.outputs.release == 'true')
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  release:
+    name: Publish release
+    needs: [version, build]
+    if: github.event_name == 'push' && needs.version.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      attestations: read
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.15"
-
-      - name: Build sdist and wheel
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-dist
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pmg-report
+          path: pmg-report
+      - name: Verify release artifacts
+        shell: bash
         run: |
-          python -m pip install --upgrade pip build twine
-          python -m build
-          twine check --strict dist/*
-
-      - uses: actions/upload-artifact@v7
+          cd dist
+          sha256sum --check -- *.sha256
+          shopt -s nullglob
+          wheels=(*.whl)
+          sdists=(*.tar.gz)
+          if (( ${#wheels[@]} != 1 || ${#sdists[@]} != 1 )); then
+            echo 'Exactly one wheel and one sdist are required.' >&2
+            exit 1
+          fi
+          for dist in "${wheels[@]}" "${sdists[@]}"; do
+            case "$dist" in
+              "dowsedb-${RELEASE_VERSION}-"*.whl | "dowsedb-${RELEASE_VERSION}.tar.gz") ;;
+              *) echo "$dist does not carry version $RELEASE_VERSION." >&2; exit 1 ;;
+            esac
+            gh attestation verify "$dist" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml" \
+              --signer-digest "$GITHUB_SHA" --source-digest "$GITHUB_SHA" \
+              --source-ref refs/heads/main --deny-self-hosted-runners
+            gh attestation verify "$dist" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml" \
+              --signer-digest "$GITHUB_SHA" --source-digest "$GITHUB_SHA" \
+              --source-ref refs/heads/main --deny-self-hosted-runners \
+              --predicate-type https://cyclonedx.org/bom
+          done
+      - name: Prepare release summary
+        shell: bash
+        run: |
+          {
+            printf '### Install\n\n```sh\n'
+            printf 'pip install %s/%s/releases/download/v%s/dowsedb-%s-py3-none-any.whl\n```\n\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$RELEASE_VERSION" "$RELEASE_VERSION"
+            printf '### Attestations\n\n'
+            printf 'Verify a download with:\n\n```sh\n'
+            printf 'gh attestation verify FILE --repo %s --source-digest %s \\\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+            printf '  --signer-workflow %s/.github/workflows/build.yml --deny-self-hosted-runners\n```\n\n' "$GITHUB_REPOSITORY"
+            cat pmg-report/pmg-summary.md
+            printf '\n[Workflow run and downloadable artifacts](%s/%s/actions/runs/%s)\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          } | tee release-summary.md >> "$GITHUB_STEP_SUMMARY"
+          cp pmg-report/pmg-results.txt dist/pmg-results.txt
+      - name: Tag and publish
+        uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6
         with:
-          name: dist
-          path: dist/
+          semantic_version: 25.0.9
+          extra_plugins: |
+            @semantic-release/exec@7.1.0
+            @semantic-release/git@11.0.1

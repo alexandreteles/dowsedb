@@ -1,0 +1,223 @@
+name: PMG dependency gate
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Release version. Empty for PR builds.
+        default: ""
+        type: string
+    outputs:
+      targets:
+        description: JSON list of test targets. Each target has a guarded wheelhouse.
+        value: ${{ jobs.plan.outputs.targets }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan guarded targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.targets.outputs.targets }}
+      gate: ${{ steps.targets.outputs.gate }}
+    steps:
+      # The single source of truth for the CI test matrix. PMG runs on Linux
+      # only, so every target's wheels are downloaded here for its platform.
+      - id: targets
+        shell: bash
+        run: |
+          targets='[
+            {"id": "linux-py3.11", "os": "ubuntu-24.04", "python": "3.11", "extras": "eval,test", "platform": "linux"},
+            {"id": "linux-py3.12", "os": "ubuntu-24.04", "python": "3.12", "extras": "eval,test", "platform": "linux"},
+            {"id": "linux-py3.13", "os": "ubuntu-24.04", "python": "3.13", "extras": "eval,test", "platform": "linux"},
+            {"id": "linux-py3.14", "os": "ubuntu-24.04", "python": "3.14", "extras": "eval,test,libsql", "platform": "linux"},
+            {"id": "linux-py3.15", "os": "ubuntu-24.04", "python": "3.15", "extras": "eval,test", "platform": "linux"},
+            {"id": "macos-py3.11", "os": "macos-15", "python": "3.11", "extras": "eval,test,libsql", "platform": "macos"},
+            {"id": "macos-py3.15", "os": "macos-15", "python": "3.15", "extras": "eval,test", "platform": "macos"},
+            {"id": "windows-py3.11", "os": "windows-2025", "python": "3.11", "extras": "eval,test,libsql", "platform": "windows"},
+            {"id": "windows-py3.14", "os": "windows-2025", "python": "3.14", "extras": "eval,test", "platform": "windows"}
+          ]'
+          # The build target holds the build backend and tools for build.yml.
+          build='{"id": "build", "os": "ubuntu-24.04", "python": "3.15", "extras": "", "platform": "linux"}'
+          echo "targets=$(jq -c . <<<"$targets")" >> "$GITHUB_OUTPUT"
+          echo "gate=$(jq -c --argjson build "$build" '. + [$build]' <<<"$targets")" >> "$GITHUB_OUTPUT"
+
+  gate:
+    name: Prepare guarded dependencies (${{ matrix.target.id }})
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.gate) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+      TARGET_ID: ${{ matrix.target.id }}
+      TARGET_PYTHON: ${{ matrix.target.python }}
+      TARGET_EXTRAS: ${{ matrix.target.extras }}
+      TARGET_PLATFORM: ${{ matrix.target.platform }}
+      COOLDOWN_DAYS: "2"
+      PIP_VERSION: "26.3.1"
+      CYCLONEDX_VERSION: "9.0.2"
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - name: Use a clean uv cache
+        run: echo "UV_CACHE_DIR=$RUNNER_TEMP/pmg-uv-cache" >> "$GITHUB_ENV"
+      - name: Start PMG
+        id: pmg
+        uses: safedep/pmg@ad7d74efddce4ed5c8b161a11945bd6e55be266c # v0.33.0
+        with:
+          version: v0.33.0
+          server-mode: true
+          enforce: true
+          paranoid: true
+          cooldown-days: ${{ env.COOLDOWN_DAYS }}
+      - name: Set release version
+        if: env.RELEASE_VERSION != ''
+        run: |
+          sed -i.bak "/^\[project\]/,/^\[/ s/^version = \"[^\"]*\"[[:space:]]*\$/version = \"$RELEASE_VERSION\"/" pyproject.toml
+          rm pyproject.toml.bak
+          grep -qx "version = \"$RELEASE_VERSION\"" pyproject.toml
+      - name: Resolve hash-pinned requirements
+        run: |
+          # Resolve one day behind the PMG cooldown so no pin lands inside it.
+          exclude_newer="$(date -u -d "$((COOLDOWN_DAYS + 1)) days ago" +%Y-%m-%dT%H:%M:%SZ)"
+          case "$TARGET_PLATFORM" in
+            linux) uv_platform=x86_64-manylinux_2_39 ;;
+            macos) uv_platform=aarch64-apple-darwin; export MACOSX_DEPLOYMENT_TARGET=15.0 ;;
+            windows) uv_platform=x86_64-pc-windows-msvc ;;
+          esac
+          mkdir -p guarded/wheelhouse
+          if [[ "$TARGET_ID" == build ]]; then
+            printf 'setuptools>=77\ntwine\n' > "$RUNNER_TEMP/requirements.in"
+            sources=("$RUNNER_TEMP/requirements.in")
+          else
+            # setuptools lets test jobs build dowsedb offline.
+            printf 'setuptools>=77\n' > "$RUNNER_TEMP/requirements.in"
+            sources=(pyproject.toml "$RUNNER_TEMP/requirements.in")
+            IFS=, read -ra extras <<<"$TARGET_EXTRAS"
+            for extra in "${extras[@]}"; do sources+=(--extra "$extra"); done
+          fi
+          uv pip compile "${sources[@]}" --python-version "$TARGET_PYTHON" \
+            --python-platform "$uv_platform" --generate-hashes --exclude-newer "$exclude_newer" \
+            --no-header --no-annotate -o guarded/requirements.txt
+          if [[ "$TARGET_ID" == build && -n "$RELEASE_VERSION" ]]; then
+            uv pip compile pyproject.toml --universal --generate-hashes \
+              --exclude-newer "$exclude_newer" --no-header -o "$RUNNER_TEMP/runtime-requirements.txt"
+          fi
+      - name: Download guarded wheels
+        run: |
+          platforms=()
+          case "$TARGET_PLATFORM" in
+            linux)
+              for minor in $(seq 17 39); do platforms+=(--platform "manylinux_2_${minor}_x86_64"); done
+              platforms+=(--platform manylinux2014_x86_64 --platform manylinux2010_x86_64 --platform manylinux1_x86_64) ;;
+            # pip expands macOS platforms to every earlier release and universal2.
+            macos) platforms+=(--platform macosx_15_0_arm64) ;;
+            windows) platforms+=(--platform win_amd64) ;;
+          esac
+          uvx --from "pip==$PIP_VERSION" pip download --dest guarded/wheelhouse \
+            --no-deps --only-binary=:all: --require-hashes \
+            --python-version "$TARGET_PYTHON" --implementation cp --abi "cp${TARGET_PYTHON/./}" \
+            "${platforms[@]}" -r guarded/requirements.txt
+      - name: Generate SBOM
+        if: matrix.target.id == 'build' && env.RELEASE_VERSION != ''
+        run: |
+          mkdir -p guarded/sboms
+          uvx --from "cyclonedx-bom==$CYCLONEDX_VERSION" cyclonedx-py requirements \
+            "$RUNNER_TEMP/runtime-requirements.txt" --pyproject pyproject.toml --mc-type library \
+            --sv 1.5 --of JSON --output-reproducible \
+            -o "guarded/sboms/dowsedb-v${RELEASE_VERSION}.cdx.json"
+      - name: Enforce PMG result
+        id: policy
+        if: always() && steps.pmg.outcome == 'success'
+        run: sudo "$PMG_BIN" proxy stop --state "$PMG_PROXY_STATE" --fail-on-violation 2>&1 | tee pmg-results.txt
+      - name: Summarize PMG result
+        if: always()
+        env:
+          PMG_RESULT: ${{ job.status }}
+          PMG_VERSION: ${{ steps.pmg.outputs.version }}
+        run: |
+          {
+            printf '#### %s\n\nResult: **%s**. PMG version: %s.\n\n' \
+              "$TARGET_ID" "${PMG_RESULT:-not run}" "${PMG_VERSION:-unavailable}"
+            printf '```text\n'
+            if [[ -f pmg-results.txt ]]; then
+              cat pmg-results.txt
+            else
+              printf 'PMG did not produce a verified result. Builds are blocked.\n'
+            fi
+            printf '\n```\n\n'
+          } | tee pmg-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: pmg-report-${{ matrix.target.id }}
+          path: |
+            pmg-summary.md
+            pmg-results.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Package guarded dependencies
+        run: tar -czf python-dependencies.tar.gz -C guarded .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: python-dependencies-${{ matrix.target.id }}
+          path: python-dependencies.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  report:
+    name: Combine PMG reports
+    needs: gate
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: pmg-report-*
+          path: reports
+      - name: Combine reports
+        env:
+          GATE_RESULT: ${{ needs.gate.result }}
+        run: |
+          shopt -s nullglob
+          {
+            printf '### PMG dependency gate\n\nResult: **%s**.\n\n' "$GATE_RESULT"
+            printf 'Policy: malware blocking, paranoid mode, and a two-day dependency cooldown.\n\n'
+            for report in reports/pmg-report-*/pmg-summary.md; do cat "$report"; done
+          } > pmg-summary.md
+          for results in reports/pmg-report-*/pmg-results.txt; do
+            printf '== %s\n' "$(basename "$(dirname "$results")")"
+            cat "$results"
+            printf '\n'
+          done > pmg-results.txt
+          if [[ "$GATE_RESULT" != success ]]; then
+            echo 'One or more PMG gates failed. Builds are blocked.' >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: pmg-report
+          path: |
+            pmg-summary.md
+            pmg-results.txt
+          if-no-files-found: error

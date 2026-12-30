@@ -1,0 +1,32 @@
+{
+  "branches": ["main"],
+  "tagFormat": "v${version}",
+  "plugins": [
+    "@semantic-release/commit-analyzer",
+    "@semantic-release/release-notes-generator",
+    [
+      "@semantic-release/exec",
+      {
+        "generateNotesCmd": "if [ -f release-summary.md ]; then cat release-summary.md; fi",
+        "verifyReleaseCmd": "if [ -n \"$RELEASE_VERSION\" ]; then test '${nextRelease.version}' = \"$RELEASE_VERSION\"; fi",
+        "prepareCmd": "sed -i.bak '/^\\[project\\]/,/^\\[/ s/^version = \"[^\"]*\"[[:space:]]*$/version = \"${nextRelease.version}\"/' pyproject.toml && rm pyproject.toml.bak && grep -qx 'version = \"${nextRelease.version}\"' pyproject.toml"
+      }
+    ],
+    [
+      "@semantic-release/git",
+      {
+        "assets": ["pyproject.toml"],
+        "message": "chore(release): ${nextRelease.version} [skip ci]"
+      }
+    ],
+    [
+      "@semantic-release/github",
+      {
+        "assets": [{ "path": "dist/*" }],
+        "successComment": false,
+        "failComment": false,
+        "releasedLabels": false
+      }
+    ]
+  ]
+}

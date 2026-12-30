@@ -164,7 +164,7 @@ large indexes (`>= 4,096` docs), pass `nprobe` (for example `nprobe=64`) to
 
 ### Optional libSQL / Turso backend
 
-Install `pip install "dowsedb[libsql]"` to opt in to `libsql` for local files or
+Install the `libsql` extra (see [Optional extras](#optional-extras)) to opt in to `libsql` for local files or
 Turso embedded replicas (or pass an already-open DB-API connection via `conn=`):
 
 ```python
@@ -233,17 +233,36 @@ On the 6,670-chunk IVF index, a live 1-document upsert followed immediately by a
 
 ## Installing
 
+dowsedb is not published to PyPI. Every release is a
+[GitHub release](https://github.com/alexandreteles/dowsedb/releases) with a
+wheel, an sdist, SHA-256 checksums, a CycloneDX SBOM, and signed build
+provenance. Replace `X.Y.Z` with the
+[latest release](https://github.com/alexandreteles/dowsedb/releases/latest):
+
 ```bash
-pip install dowsedb
+pip install https://github.com/alexandreteles/dowsedb/releases/download/vX.Y.Z/dowsedb-X.Y.Z-py3-none-any.whl
 ```
 
 Or with [uv](https://docs.astral.sh/uv/) (faster, and manages the virtualenv for you):
 
 ```bash
-uv venv && uv pip install dowsedb
+uv venv && uv pip install https://github.com/alexandreteles/dowsedb/releases/download/vX.Y.Z/dowsedb-X.Y.Z-py3-none-any.whl
 # or, inside a uv-managed project:
-uv add dowsedb
+uv add "dowsedb @ https://github.com/alexandreteles/dowsedb/releases/download/vX.Y.Z/dowsedb-X.Y.Z-py3-none-any.whl"
 ```
+
+### Verify a release
+
+Download the wheel from the release page and check that GitHub Actions built it
+from this repository on a GitHub-hosted runner:
+
+```bash
+gh attestation verify dowsedb-X.Y.Z-py3-none-any.whl --repo alexandreteles/dowsedb \
+  --signer-workflow alexandreteles/dowsedb/.github/workflows/build.yml --deny-self-hosted-runners
+```
+
+Add `--predicate-type https://cyclonedx.org/bom` to verify the SBOM attestation.
+Each release also lists the commit to pass to `--source-digest`.
 
 ### Try the CLI without installing (uvx)
 
@@ -253,9 +272,10 @@ section below for the full reference) in a throwaway environment, no venv or
 persistent install needed:
 
 ```bash
-uvx dowsedb index --documents corpus.jsonl --queries queries.jsonl --db idx.db
-uvx dowsedb search "some query" --db idx.db --mode hybrid --rerank float
-uvx dowsedb batch-search --db idx.db --mode hybrid --output run.trec
+WHEEL=https://github.com/alexandreteles/dowsedb/releases/download/vX.Y.Z/dowsedb-X.Y.Z-py3-none-any.whl
+uvx --from "$WHEEL" dowsedb index --documents corpus.jsonl --queries queries.jsonl --db idx.db
+uvx --from "$WHEEL" dowsedb search "some query" --db idx.db --mode hybrid --rerank float
+uvx --from "$WHEEL" dowsedb batch-search --db idx.db --mode hybrid --output run.trec
 ```
 
 Since dowsedb has no compiled artifacts of its own, `uvx` just downloads the
@@ -365,10 +385,14 @@ Changing input length or model numerics can change retrieval results.
 
 ## Optional extras
 
-- `pip install "dowsedb[dense]"` / `uv pip install "dowsedb[dense]"` — dense/hybrid search via `sentence-transformers`
-- `pip install "dowsedb[eval]"` / `uv pip install "dowsedb[eval]"` — `Run.to_dataframe()` via `pandas`
-- `pip install "dowsedb[libsql]"` / `uv pip install "dowsedb[libsql]"` — opt-in `libsql` backend for Turso embedded replicas
-- `pip install "dowsedb[all]"` / `uv pip install "dowsedb[all]"` — `dense` + `eval`
+Add extras to the release wheel URL, for example
+`pip install "dowsedb[dense] @ https://github.com/alexandreteles/dowsedb/releases/download/vX.Y.Z/dowsedb-X.Y.Z-py3-none-any.whl"`
+(the same requirement works with `uv pip install`):
+
+- `dense` — dense/hybrid search via `sentence-transformers`
+- `eval` — `Run.to_dataframe()` via `pandas`
+- `libsql` — opt-in `libsql` backend for Turso embedded replicas
+- `all` — `dense` + `eval`
 
 
 ## Attribution

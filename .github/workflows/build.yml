@@ -1,0 +1,119 @@
+name: Build artifacts
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Release version. Empty for PR builds.
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build distributions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+      UV_OFFLINE: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: python-dependencies-build
+      - name: Extract guarded dependencies
+        run: mkdir guarded && tar -xzf python-dependencies.tar.gz -C guarded
+      - name: Install Python
+        # Python itself comes from GitHub, not from a package registry.
+        run: UV_OFFLINE=false uv python install 3.15
+      - name: Set release version
+        if: inputs.version != ''
+        run: |
+          sed -i.bak "/^\[project\]/,/^\[/ s/^version = \"[^\"]*\"[[:space:]]*\$/version = \"$RELEASE_VERSION\"/" pyproject.toml
+          rm pyproject.toml.bak
+          grep -qx "version = \"$RELEASE_VERSION\"" pyproject.toml
+      - name: Build sdist and wheel
+        run: uv build --python 3.15 --no-index --find-links guarded/wheelhouse --out-dir dist
+      - name: Check distributions
+        run: |
+          uv venv --python 3.15 "$RUNNER_TEMP/tools"
+          uv pip install --python "$RUNNER_TEMP/tools" --no-index --find-links guarded/wheelhouse \
+            --require-hashes -r guarded/requirements.txt
+          "$RUNNER_TEMP/tools/bin/twine" check --strict dist/*
+      - name: Package
+        run: |
+          name=dowsedb
+          if [[ -n "$RELEASE_VERSION" ]]; then
+            name="dowsedb-v${RELEASE_VERSION}"
+          fi
+          cd dist
+          sha256sum -- *.whl *.tar.gz > "$name.sha256"
+          cat "$name.sha256"
+      - name: Collect SBOM
+        if: inputs.version != ''
+        run: cp "guarded/sboms/dowsedb-v${RELEASE_VERSION}.cdx.json" dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: build-dist
+          path: dist/
+          if-no-files-found: error
+
+  attest:
+    name: Attest release artifacts
+    needs: build
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      PACKAGE_NAME: dowsedb-v${{ inputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: build-dist
+          path: dist
+      - name: Verify distribution checksums
+        working-directory: dist
+        run: sha256sum --check -- "$PACKAGE_NAME.sha256"
+      - name: Attest build provenance
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/*
+      - name: Attest SBOM
+        id: sbom
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+          sbom-path: dist/${{ env.PACKAGE_NAME }}.cdx.json
+      - name: Collect attestation bundles
+        env:
+          PROVENANCE_BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          SBOM_BUNDLE: ${{ steps.sbom.outputs.bundle-path }}
+        run: |
+          cp "$PROVENANCE_BUNDLE" "dist/$PACKAGE_NAME.provenance.json"
+          cp "$SBOM_BUNDLE" "dist/$PACKAGE_NAME.sbom-attestation.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
