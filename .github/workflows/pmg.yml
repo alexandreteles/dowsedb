@@ -152,9 +152,10 @@ jobs:
         if: matrix.target.id == 'build' && env.RELEASE_VERSION != ''
         run: |
           mkdir -p guarded/sboms
+          # Keep serialNumber in the CycloneDX JSON because actions/attest requires it.
           uvx --from "cyclonedx-bom==$CYCLONEDX_VERSION" cyclonedx-py requirements \
             "$RUNNER_TEMP/runtime-requirements.txt" --pyproject pyproject.toml --mc-type library \
-            --sv 1.5 --of JSON --output-reproducible \
+            --sv 1.5 --of JSON \
             -o "guarded/sboms/dowsedb-v${RELEASE_VERSION}.cdx.json"
       - name: Enforce PMG result
         id: policy
