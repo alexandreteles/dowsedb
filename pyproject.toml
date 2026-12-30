@@ -25,8 +25,8 @@ classifiers = [
 dependencies = [
     "faiss-cpu>=1.16.0",
     "msgspec>=0.18.6; implementation_name == 'cpython'",
-    "numba>=0.60",
-    "numpy>=1.25",
+    "numba>=0.68.1",
+    "numpy>=2.4.1",
     "tantivy>=0.27.0",
     "tqdm>=4.60",
 ]
