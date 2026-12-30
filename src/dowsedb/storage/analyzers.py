@@ -1,13 +1,17 @@
 """Multilingual Tantivy analyzers, language routing, script folding, and custom tokenizer hooks."""
+
 from __future__ import annotations
 
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import tantivy
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
 
 STEMMER_LANGUAGES: tuple[str, ...] = (
     "arabic",
@@ -34,11 +38,26 @@ _STEMMER_SET = frozenset(STEMMER_LANGUAGES)
 
 # ISO 639-1 / common aliases mapped to Tantivy's built-in Snowball stemmer names.
 _LANGUAGE_ALIASES: dict[str, str] = {
-    "ar": "arabic", "da": "danish", "nl": "dutch", "en": "english", "fi": "finnish",
-    "fr": "french", "de": "german", "el": "greek", "hu": "hungarian", "it": "italian",
-    "no": "norwegian", "nb": "norwegian", "nn": "norwegian", "pt": "portuguese",
-    "ro": "romanian", "ru": "russian", "es": "spanish", "sv": "swedish",
-    "ta": "tamil", "tr": "turkish",
+    "ar": "arabic",
+    "da": "danish",
+    "nl": "dutch",
+    "en": "english",
+    "fi": "finnish",
+    "fr": "french",
+    "de": "german",
+    "el": "greek",
+    "hu": "hungarian",
+    "it": "italian",
+    "no": "norwegian",
+    "nb": "norwegian",
+    "nn": "norwegian",
+    "pt": "portuguese",
+    "ro": "romanian",
+    "ru": "russian",
+    "es": "spanish",
+    "sv": "swedish",
+    "ta": "tamil",
+    "tr": "turkish",
 }
 
 _MULTILINGUAL_ALIASES = frozenset({"multilingual", "multi", "auto"})
@@ -90,10 +109,12 @@ def normalize_stemmer_language(value: str) -> str:
     mapped = _LANGUAGE_ALIASES.get(primary)
     if mapped is not None:
         return mapped
-    raise ValueError(f"Unsupported language {value!r}; expected 'multilingual' or one of {STEMMER_LANGUAGES}")
+    raise ValueError(
+        f"Unsupported language {value!r}; expected 'multilingual' or one of {STEMMER_LANGUAGES}"
+    )
 
 
-def resolve_doc_language(value: object) -> "str | None":
+def resolve_doc_language(value: object) -> str | None:
     """Best-effort map of a document's language tag (e.g. 'en-US', 'de', 'pt-BR') to a Snowball name."""
     if not isinstance(value, str):
         return None
@@ -113,9 +134,9 @@ class LexicalConfig:
     """Serializable specification of an index's Tantivy schema and tokenizers."""
 
     mode: str = "multilingual"
-    language: "str | None" = None
+    language: str | None = None
     languages: tuple[str, ...] = ()
-    custom_kind: "str | None" = None
+    custom_kind: str | None = None
 
     def to_json(self) -> str:
         payload = {
@@ -128,7 +149,7 @@ class LexicalConfig:
         return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
     @classmethod
-    def from_json(cls, raw: str) -> "LexicalConfig":
+    def from_json(cls, raw: str) -> LexicalConfig:
         data = json.loads(raw)
         if data.get("v") != _SCHEMA_FORMAT_VERSION:
             return cls()
@@ -147,7 +168,7 @@ class LexicalConfig:
     def is_callable_custom(self) -> bool:
         return self.mode == "custom" and self.custom_kind == "callable"
 
-    def word_fields(self, query_language: "str | None" = None) -> "list[str]":
+    def word_fields(self, query_language: str | None = None) -> list[str]:
         resolved = None
         if query_language is not None:
             cleaned = query_language.strip().lower() if isinstance(query_language, str) else ""
@@ -159,7 +180,7 @@ class LexicalConfig:
             return ["text", f"text_{resolved}"] if resolved in self.languages else ["text"]
         return ["text", *(f"text_{lang}" for lang in self.languages)]
 
-    def field_boosts(self, fields: "list[str]") -> "dict[str, float] | None":
+    def field_boosts(self, fields: list[str]) -> dict[str, float] | None:
         if len(fields) <= 1 or "text" not in fields:
             return None
         return {field: (2.0 if field == "text" else 1.0) for field in fields}
@@ -167,10 +188,10 @@ class LexicalConfig:
 
 def build_lexical_config(
     *,
-    language: "str | None" = None,
-    languages: "str | Iterable[str] | None" = None,
+    language: str | None = None,
+    languages: str | Iterable[str] | None = None,
     tokenizer=None,
-) -> "tuple[LexicalConfig, object | None]":
+) -> tuple[LexicalConfig, object | None]:
     """Validate and resolve user-supplied analyzer options into a ``LexicalConfig``."""
     if tokenizer is not None:
         if language is not None or languages is not None:
@@ -179,7 +200,9 @@ def build_lexical_config(
             return LexicalConfig(mode="custom", custom_kind="analyzer"), tokenizer
         if callable(tokenizer):
             return LexicalConfig(mode="custom", custom_kind="callable"), tokenizer
-        raise TypeError("tokenizer must be a tantivy.TextAnalyzer or a callable taking text -> tokens")
+        raise TypeError(
+            "tokenizer must be a tantivy.TextAnalyzer or a callable taking text -> tokens"
+        )
 
     resolved_languages: tuple[str, ...] = ()
     if languages is not None:
@@ -190,7 +213,9 @@ def build_lexical_config(
                 parts = [part.strip() for part in languages.split(",") if part.strip()]
                 if not parts:
                     raise ValueError("languages must not be empty")
-                resolved_languages = tuple(sorted({normalize_stemmer_language(part) for part in parts}))
+                resolved_languages = tuple(
+                    sorted({normalize_stemmer_language(part) for part in parts})
+                )
         else:
             items = list(languages)
             if not items:
@@ -214,11 +239,11 @@ def build_lexical_config(
 def resolve_lexical_config(
     conn,
     *,
-    language: "str | None" = None,
-    languages: "str | Iterable[str] | None" = None,
+    language: str | None = None,
+    languages: str | Iterable[str] | None = None,
     tokenizer=None,
     readonly: bool = False,
-) -> "tuple[LexicalConfig, object | None]":
+) -> tuple[LexicalConfig, object | None]:
     """Load, validate, and (on writable connections) persist an index's ``LexicalConfig``."""
     from . import sqlite as sqlite_store
 
@@ -227,7 +252,9 @@ def resolve_lexical_config(
     explicit = language is not None or languages is not None or tokenizer is not None
 
     if explicit:
-        config, custom_tok = build_lexical_config(language=language, languages=languages, tokenizer=tokenizer)
+        config, custom_tok = build_lexical_config(
+            language=language, languages=languages, tokenizer=tokenizer
+        )
         if readonly:
             if saved is not None and saved != config:
                 raise ValueError(
@@ -240,8 +267,14 @@ def resolve_lexical_config(
 
     if saved is not None:
         if saved.mode == "custom":
-            hint = "" if readonly else " (or pass language='multilingual' to rebuild with a built-in analyzer)"
-            raise ValueError(f"This index uses a custom tokenizer; pass tokenizer=... to open it{hint}")
+            hint = (
+                ""
+                if readonly
+                else " (or pass language='multilingual' to rebuild with a built-in analyzer)"
+            )
+            raise ValueError(
+                f"This index uses a custom tokenizer; pass tokenizer=... to open it{hint}"
+            )
         return saved, None
 
     config = LexicalConfig()
@@ -272,7 +305,7 @@ def has_special_script(text: str) -> bool:
     return not text.isascii() and _SPECIAL_SCRIPT_RE.search(text) is not None
 
 
-def _clean_indic_runs(text: str) -> "list[str]":
+def _clean_indic_runs(text: str) -> list[str]:
     """Split Indic/Tibetan blocks on punctuation while keeping combining marks attached to words."""
     words: list[str] = []
     for match in _INDIC_RUN_RE.finditer(text):
@@ -289,7 +322,7 @@ def _clean_indic_runs(text: str) -> "list[str]":
     return words
 
 
-def split_query_segments(text: str) -> "tuple[list[str], list[str], list[str]]":
+def split_query_segments(text: str) -> tuple[list[str], list[str], list[str]]:
     """Split *text* into ``(word_terms, spaceless_runs, indic_words)`` after multilingual folding."""
     folded = fold_text(text)
     if folded.isascii():
@@ -305,7 +338,7 @@ def split_query_segments(text: str) -> "tuple[list[str], list[str], list[str]]":
     return word_terms, spaceless_runs, indic_words
 
 
-def _build_word_analyzer(stemmer_language: "str | None" = None) -> tantivy.TextAnalyzer:
+def _build_word_analyzer(stemmer_language: str | None = None) -> tantivy.TextAnalyzer:
     # Tamil uses combining pulli/vowel marks that SimpleTokenizer would split mid-word.
     base_tokenizer = (
         tantivy.Tokenizer.regex(_INDIC_WORD_TANTIVY_REGEX)
@@ -357,13 +390,17 @@ def register_tokenizers(index: tantivy.Index, config: LexicalConfig, custom_toke
     if config.mode == "custom":
         if config.custom_kind == "analyzer":
             if not isinstance(custom_tokenizer, tantivy.TextAnalyzer):
-                raise ValueError("Custom tantivy.TextAnalyzer must be passed via tokenizer=... to open this index")
+                raise ValueError(
+                    "Custom tantivy.TextAnalyzer must be passed via tokenizer=... to open this index"
+                )
             index.register_tokenizer("dowse_custom", custom_tokenizer)
         return
 
     if config.mode == "language":
         assert config.language is not None
-        index.register_tokenizer(f"dowse_stem_{config.language}", _build_word_analyzer(config.language))
+        index.register_tokenizer(
+            f"dowse_stem_{config.language}", _build_word_analyzer(config.language)
+        )
     else:
         index.register_tokenizer("dowse_multi", _build_word_analyzer(None))
 
@@ -372,7 +409,9 @@ def register_tokenizers(index: tantivy.Index, config: LexicalConfig, custom_toke
         index.register_tokenizer(f"dowse_stem_{lang}", _build_word_analyzer(lang))
 
 
-def create_index(schema: tantivy.Schema, config: LexicalConfig, custom_tokenizer=None, path=None) -> tantivy.Index:
+def create_index(
+    schema: tantivy.Schema, config: LexicalConfig, custom_tokenizer=None, path=None
+) -> tantivy.Index:
     """Create a Tantivy index and register every analyzer required by *config*."""
     index = tantivy.Index(schema) if path is None else tantivy.Index(schema, path=str(path))
     register_tokenizers(index, config, custom_tokenizer)
@@ -394,8 +433,8 @@ def pre_tokenize(text: str, custom_fn: Callable) -> tantivy.PreTokenizedString:
 
     tokens: list[tantivy.Token] = []
     text_lower = text.lower()
-    lower_to_orig: "list[int] | None" = None
-    orig_to_lower: "list[int] | None" = None
+    lower_to_orig: list[int] | None = None
+    orig_to_lower: list[int] | None = None
     if len(text_lower) != len(text):
         lower_to_orig = []
         orig_to_lower = [0] * (len(text) + 1)
@@ -466,7 +505,7 @@ def build_document(
     text: str,
     config: LexicalConfig,
     *,
-    doc_lang: "str | None" = None,
+    doc_lang: str | None = None,
     custom_tokenizer=None,
 ) -> tantivy.Document:
     """Construct a Tantivy ``Document`` populated according to *config* and *doc_lang*."""

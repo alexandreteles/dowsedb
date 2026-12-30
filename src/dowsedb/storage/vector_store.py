@@ -1,4 +1,5 @@
 """Versioned memmapped vector sidecar store with in-memory delta overlay."""
+
 from __future__ import annotations
 
 import json
@@ -7,8 +8,9 @@ import shutil
 import sqlite3
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -16,6 +18,9 @@ from ..search.precision import PRECISIONS
 from ..vector.matrix import MATRIX_CLASSES, BinaryMatrix
 from . import sqlite as sqlite_store
 from . import vectors as vector_storage
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _MIN_DELTA_ROWS = 512
 _MAX_DELTA_ROWS = 2048
@@ -34,16 +39,12 @@ def _close_memmap(array, *, flush: bool = False) -> None:
         seen.add(id(array))
         if isinstance(array, np.memmap):
             if flush:
-                try:
+                with suppress(OSError, ValueError, BufferError):
                     array.flush()
-                except Exception:
-                    pass
             mapping = getattr(array, "_mmap", None)
             if mapping is not None:
-                try:
+                with suppress(OSError, ValueError, BufferError):
                     mapping.close()
-                except Exception:
-                    pass
             return
         array = getattr(array, "base", None)
 
@@ -65,7 +66,7 @@ def _close_matrix(matrix, *, flush: bool = False) -> None:
             _close_memmap(getattr(ivf, attr, None), flush=flush)
 
 
-def _read_generation_meta(directory: Path) -> "dict | None":
+def _read_generation_meta(directory: Path) -> dict | None:
     meta_path = directory / _META_FILE
     if not meta_path.is_file():
         return None
@@ -93,21 +94,23 @@ def _generation_dir(root: Path, precision: str, version: int) -> Path:
 
 def _find_latest_generation(
     root: Path, precision: str, dim: int, db_index_id: str, max_version: int
-) -> "tuple[int, Path] | None":
+) -> tuple[int, Path] | None:
     if not root.is_dir():
         return None
     prefix = f"{precision}-v"
-    best: "tuple[int, Path] | None" = None
+    best: tuple[int, Path] | None = None
     for entry in root.iterdir():
         if not entry.is_dir() or not entry.name.startswith(prefix):
             continue
-        suffix = entry.name[len(prefix):]
+        suffix = entry.name[len(prefix) :]
         if not suffix.isdigit():
             continue
         version = int(suffix)
         if version > max_version:
             continue
-        if (best is None or version > best[0]) and _matches_generation(entry, precision, dim, db_index_id):
+        if (best is None or version > best[0]) and _matches_generation(
+            entry, precision, dim, db_index_id
+        ):
             best = (version, entry)
     return best
 
@@ -123,7 +126,7 @@ def _prune_old_generations(root: Path, precision: str, keep_version: int) -> Non
             continue
         name = entry.name
         if name.startswith(prefix):
-            suffix = name[len(prefix):]
+            suffix = name[len(prefix) :]
             if suffix.isdigit() and int(suffix) != keep_version:
                 shutil.rmtree(entry, ignore_errors=True)
         elif name.startswith(tmp_prefix):
@@ -134,7 +137,9 @@ def _prune_old_generations(root: Path, precision: str, keep_version: int) -> Non
                 pass
 
 
-def _read_delta_matrix(conn, precision: str, dim: int, rowids: "list[int]") -> "tuple[object | None, dict[int, str]]":
+def _read_delta_matrix(
+    conn, precision: str, dim: int, rowids: list[int]
+) -> tuple[object | None, dict[int, str]]:
     """Read a small subset of live vectors from SQLite into an in-memory matrix sorted by ``d.id``."""
     if not rowids:
         return None, {}
@@ -173,13 +178,13 @@ def _read_delta_matrix(conn, precision: str, dim: int, rowids: "list[int]") -> "
 
 
 def _merge_hits(
-    base_hits: "list[tuple[int, float | int]]",
-    delta_hits: "list[tuple[int, float | int]]",
+    base_hits: list[tuple[int, float | int]],
+    delta_hits: list[tuple[int, float | int]],
     limit: int,
     lower_is_better: bool,
-    base_doc_ids: "dict[int, str]",
-    delta_doc_ids: "dict[int, str]",
-) -> "tuple[list[int], list[float | int]]":
+    base_doc_ids: dict[int, str],
+    delta_doc_ids: dict[int, str],
+) -> tuple[list[int], list[float | int]]:
     if not delta_hits:
         chosen = base_hits[:limit]
         return [r for r, _ in chosen], [s for _, s in chosen]
@@ -202,11 +207,15 @@ def _merge_hits(
     keyed = []
     for idx, (rowid, score) in enumerate(base_hits):
         primary = score if lower_is_better else -score
-        key = (primary, 0, base_doc_ids[rowid], 0) if score in tied_scores else (primary, 1, "", idx)
+        key = (
+            (primary, 0, base_doc_ids[rowid], 0) if score in tied_scores else (primary, 1, "", idx)
+        )
         keyed.append((key, rowid, score))
     for idx, (rowid, score) in enumerate(delta_hits):
         primary = score if lower_is_better else -score
-        key = (primary, 0, delta_doc_ids[rowid], 0) if score in tied_scores else (primary, 1, "", idx)
+        key = (
+            (primary, 0, delta_doc_ids[rowid], 0) if score in tied_scores else (primary, 1, "", idx)
+        )
         keyed.append((key, rowid, score))
     keyed.sort(key=lambda item: item[0])
     chosen = keyed[:limit]
@@ -220,8 +229,8 @@ class DeltaMatrix:
         self,
         base,
         delta,
-        delta_doc_ids: "dict[int, str]",
-        excluded_rowids: "set[int]",
+        delta_doc_ids: dict[int, str],
+        excluded_rowids: set[int],
         *,
         lower_is_better: bool,
         conn,
@@ -231,14 +240,16 @@ class DeltaMatrix:
         self._delta_doc_ids = delta_doc_ids
         self.excluded_rowids = excluded_rowids
         self._excluded_in_base = (
-            int(len(base.positions_for_rowids(list(excluded_rowids))))
+            len(base.positions_for_rowids(list(excluded_rowids)))
             if excluded_rowids and len(base.rows) > 0
             else 0
         )
         self._lower_is_better = lower_is_better
         self._conn = conn
 
-    def search(self, query_blobs: "list[bytes]", k: int, budget: int = 0, *, nprobe: "int | None" = None):
+    def search(
+        self, query_blobs: list[bytes], k: int, budget: int = 0, *, nprobe: int | None = None
+    ):
         if k <= 0 or not query_blobs:
             return [([], []) for _ in query_blobs]
         base_len = len(self.base.rows)
@@ -248,22 +259,26 @@ class DeltaMatrix:
             raw_base = self.base.search(query_blobs, base_k, budget, nprobe=nprobe)
             if self._excluded_in_base > 0:
                 base_lists = [
-                    [(r, s) for r, s in zip(rids, scores) if r not in self.excluded_rowids][:k]
+                    [
+                        (r, s)
+                        for r, s in zip(rids, scores, strict=True)
+                        if r not in self.excluded_rowids
+                    ][:k]
                     for rids, scores in raw_base
                 ]
             else:
-                base_lists = [list(zip(rids, scores)) for rids, scores in raw_base]
+                base_lists = [list(zip(rids, scores, strict=True)) for rids, scores in raw_base]
         else:
             base_lists = [[] for _ in query_blobs]
 
         if self.delta is not None and len(self.delta.rows) > 0:
             raw_delta = self.delta.search(query_blobs, k, budget)
-            delta_lists = [list(zip(rids, scores)) for rids, scores in raw_delta]
+            delta_lists = [list(zip(rids, scores, strict=True)) for rids, scores in raw_delta]
         else:
             delta_lists = [[] for _ in query_blobs]
 
         tied_base_rowids: list[int] = []
-        for b_hits, d_hits in zip(base_lists, delta_lists):
+        for b_hits, d_hits in zip(base_lists, delta_lists, strict=True):
             if b_hits and d_hits:
                 common = {s for _, s in b_hits} & {s for _, s in d_hits}
                 if common:
@@ -275,7 +290,7 @@ class DeltaMatrix:
         )
         return [
             _merge_hits(b_hits, d_hits, k, self._lower_is_better, base_doc_ids, self._delta_doc_ids)
-            for b_hits, d_hits in zip(base_lists, delta_lists)
+            for b_hits, d_hits in zip(base_lists, delta_lists, strict=True)
         ]
 
     def score_rowids(self, query_blob: bytes, rowids, k: int):
@@ -286,11 +301,11 @@ class DeltaMatrix:
         b_hits: list[tuple[int, float | int]] = []
         if base_targets and len(self.base.rows) > 0:
             b_rids, b_scores = self.base.score_rowids(query_blob, base_targets, k)
-            b_hits = list(zip(b_rids, b_scores))
+            b_hits = list(zip(b_rids, b_scores, strict=True))
         d_hits: list[tuple[int, float | int]] = []
         if delta_targets and self.delta is not None and len(self.delta.rows) > 0:
             d_rids, d_scores = self.delta.score_rowids(query_blob, delta_targets, k)
-            d_hits = list(zip(d_rids, d_scores))
+            d_hits = list(zip(d_rids, d_scores, strict=True))
         tied_base: list[int] = []
         if b_hits and d_hits:
             common = {s for _, s in b_hits} & {s for _, s in d_hits}
@@ -301,7 +316,9 @@ class DeltaMatrix:
             if tied_base
             else {}
         )
-        return _merge_hits(b_hits, d_hits, k, self._lower_is_better, base_doc_ids, self._delta_doc_ids)
+        return _merge_hits(
+            b_hits, d_hits, k, self._lower_is_better, base_doc_ids, self._delta_doc_ids
+        )
 
 
 @dataclass
@@ -310,7 +327,7 @@ class _CacheEntry:
     dim: int
     vector_version: int
     index_id: str
-    base_version: "int | None"
+    base_version: int | None
     base_matrix: object
     matrix: object
 
@@ -318,7 +335,7 @@ class _CacheEntry:
 class VectorStore:
     """Manages versioned memmapped vector sidecars (with packed int8/IVF) and delta overlays."""
 
-    def __init__(self, directory: "Path | None", *, readonly: bool = False):
+    def __init__(self, directory: Path | None, *, readonly: bool = False):
         self._dir = None if directory is None else directory.resolve()
         self._readonly = readonly
         self._entries: dict[str, _CacheEntry] = {}
@@ -328,7 +345,9 @@ class VectorStore:
         data_version, changes = sqlite_store.connection_stamp(conn)
         return data_version, changes - self.ignored_changes
 
-    def _build_generation(self, conn, precision: str, dim: int, version: int, db_index_id: str) -> Path:
+    def _build_generation(
+        self, conn, precision: str, dim: int, version: int, db_index_id: str
+    ) -> Path:
         assert self._dir is not None
         self._dir.mkdir(parents=True, exist_ok=True)
         target = _generation_dir(self._dir, precision, version)
@@ -342,7 +361,9 @@ class VectorStore:
             _close_matrix(built, flush=True)
             del built
             meta = {"precision": precision, "dim": dim, "version": version, "index_id": db_index_id}
-            (stage / _META_FILE).write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+            (stage / _META_FILE).write_text(
+                json.dumps(meta, separators=(",", ":")), encoding="utf-8"
+            )
             try:
                 stage.rename(target)
             except OSError:
@@ -380,7 +401,12 @@ class VectorStore:
 
         current_ver = sqlite_store.vector_version(conn)
         db_id = sqlite_store.index_id(conn)
-        if entry is not None and entry.vector_version == current_ver and entry.index_id == db_id and entry.dim == dim:
+        if (
+            entry is not None
+            and entry.vector_version == current_ver
+            and entry.index_id == db_id
+            and entry.dim == dim
+        ):
             entry.stamp = stamp
             return entry.matrix
 
@@ -408,7 +434,9 @@ class VectorStore:
                     )
                 base_count = len(base.rows)
                 if base_count > 0 or self._readonly:
-                    dirty = sqlite_store.vector_delta_rowids(conn, disk_ver, current_ver, _delta_limit(base_count))
+                    dirty = sqlite_store.vector_delta_rowids(
+                        conn, disk_ver, current_ver, _delta_limit(base_count)
+                    )
                     if dirty is not None:
                         delta, delta_ids = _read_delta_matrix(conn, precision, dim, dirty)
                         wrapped = DeltaMatrix(
@@ -420,7 +448,8 @@ class VectorStore:
                             conn=conn,
                         )
                         return self._replace_entry(
-                            precision, _CacheEntry(stamp, dim, current_ver, db_id, disk_ver, base, wrapped)
+                            precision,
+                            _CacheEntry(stamp, dim, current_ver, db_id, disk_ver, base, wrapped),
                         )
                 if not reuse_base:
                     _close_matrix(base)
@@ -431,7 +460,11 @@ class VectorStore:
                 precision, _CacheEntry(stamp, dim, current_ver, db_id, None, matrix, matrix)
             )
 
-        if entry is not None and entry.base_version == current_ver and (entry.index_id != db_id or entry.dim != dim):
+        if (
+            entry is not None
+            and entry.base_version == current_ver
+            and (entry.index_id != db_id or entry.dim != dim)
+        ):
             self._entries.pop(precision, None)
             _close_matrix(entry.base_matrix)
         target = self._build_generation(conn, precision, dim, current_ver, db_id)
@@ -456,12 +489,21 @@ class VectorStore:
             if dim is None:
                 continue
             entry = self._entries.get(precision)
-            if entry is not None and entry.base_version == current_ver and (entry.index_id != db_id or entry.dim != dim):
+            if (
+                entry is not None
+                and entry.base_version == current_ver
+                and (entry.index_id != db_id or entry.dim != dim)
+            ):
                 self._entries.pop(precision, None)
                 _close_matrix(entry.base_matrix)
                 entry = None
             target = self._build_generation(conn, precision, dim, current_ver, db_id)
-            if entry is not None and entry.base_version == current_ver and entry.index_id == db_id and entry.dim == dim:
+            if (
+                entry is not None
+                and entry.base_version == current_ver
+                and entry.index_id == db_id
+                and entry.dim == dim
+            ):
                 base = entry.base_matrix
             else:
                 base = MATRIX_CLASSES[precision].open(target, dim)

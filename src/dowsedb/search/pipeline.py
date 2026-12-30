@@ -1,4 +1,5 @@
 """Interactive and batch search orchestration across lexical, semantic, and hybrid modes."""
+
 from __future__ import annotations
 
 from itertools import islice
@@ -33,7 +34,7 @@ def _validate_search_limits(
     candidate_limit: int,
     rrf_k: int,
     mode: str,
-    rerank_with: "str | None",
+    rerank_with: str | None,
 ) -> None:
     if top_k < 0:
         raise ValueError("top_k must be non-negative")
@@ -52,18 +53,18 @@ def search_one(
     *,
     mode: str = "lexical",
     top_k: int = 10,
-    rerank: "bool | str" = False,
+    rerank: bool | str = False,
     precision: str = "binary",
     rerank_depth: int = 200,
     candidate_limit: int = 50,
     rrf_k: int = 60,
     raw: bool = False,
     query_embedding=None,
-    nprobe: "int | None" = None,
-    fuzzy: "bool | int" = False,
+    nprobe: int | None = None,
+    fuzzy: bool | int = False,
     prefix: bool = False,
-    language: "str | None" = None,
-) -> "list[SearchResult]":
+    language: str | None = None,
+) -> list[SearchResult]:
     """Execute a single interactive search query against *index*."""
     rerank_with = normalize_rerank(rerank)
     nprobe = validate_nprobe(nprobe)
@@ -73,8 +74,15 @@ def search_one(
     if mode == "lexical":
         base_limit = rerank_depth if rerank_with else top_k
         ranked = lexical_rank(
-            index.conn, index._lexical, index._decode_payload, query,
-            limit=base_limit, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language,
+            index.conn,
+            index._lexical,
+            index._decode_payload,
+            query,
+            limit=base_limit,
+            raw=raw,
+            fuzzy=fuzzy,
+            prefix=prefix,
+            language=language,
             committed=index._committed_read,
         )
         if rerank_with:
@@ -83,13 +91,26 @@ def search_one(
             )
     elif mode == "semantic":
         ranked = _semantic_rank(
-            index, query_text=query, vectors=vectors, limit=top_k,
-            precision=normalize_precision(precision), rerank=rerank_with, rerank_depth=rerank_depth, nprobe=nprobe,
+            index,
+            query_text=query,
+            vectors=vectors,
+            limit=top_k,
+            precision=normalize_precision(precision),
+            rerank=rerank_with,
+            rerank_depth=rerank_depth,
+            nprobe=nprobe,
         )
     elif mode == "hybrid":
         lexical = lexical_rank(
-            index.conn, index._lexical, index._decode_payload, query,
-            limit=candidate_limit, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language,
+            index.conn,
+            index._lexical,
+            index._decode_payload,
+            query,
+            limit=candidate_limit,
+            raw=raw,
+            fuzzy=fuzzy,
+            prefix=prefix,
+            language=language,
             committed=index._committed_read,
         )
         semantic = _semantic_rank(
@@ -111,21 +132,21 @@ def search_one(
 
 def batch_search(
     index,
-    queries: "str | list[str] | None" = None,
+    queries: str | list[str] | None = None,
     *,
     mode: str = "lexical",
     top_k: int = 10,
-    rerank: "bool | str" = False,
+    rerank: bool | str = False,
     precision: str = "binary",
     rerank_depth: int = 200,
     candidate_limit: int = 50,
     rrf_k: int = 60,
     raw: bool = False,
     include_documents: bool = True,
-    nprobe: "int | None" = None,
-    fuzzy: "bool | int" = False,
+    nprobe: int | None = None,
+    fuzzy: bool | int = False,
     prefix: bool = False,
-    language: "str | None" = None,
+    language: str | None = None,
 ) -> Run:
     """Execute stored queries in batch against *index* and return a :class:`Run`."""
     rerank_with = normalize_rerank(rerank)
@@ -138,13 +159,15 @@ def batch_search(
     query_ids = resolve_query_ids(queries, index.queries)
     run = Run()
     description = f"batch_search(mode={mode!r}, rerank={rerank_with!r})"
-    dense_options = dict(
-        precision=resolved_precision,
-        rerank=rerank_with,
-        rerank_depth=rerank_depth,
-        nprobe=nprobe,
+    dense_options = {
+        "precision": resolved_precision,
+        "rerank": rerank_with,
+        "rerank_depth": rerank_depth,
+        "nprobe": nprobe,
+    }
+    needed_precisions = (
+        {resolved_precision, rerank_with} - {None} if mode in ("semantic", "hybrid") else set()
     )
-    needed_precisions = {resolved_precision, rerank_with} - {None} if mode in ("semantic", "hybrid") else set()
     inputs = iter_batch_query_inputs(
         index.conn,
         index._model,
@@ -186,19 +209,19 @@ def _batch_rank_one(
     index,
     mode: str,
     query_id: str,
-    query_text: "str | None",
+    query_text: str | None,
     query_vectors,
     *,
     top_k: int,
-    rerank_with: "str | None",
+    rerank_with: str | None,
     rerank_depth: int,
     candidate_limit: int,
     rrf_k: int,
     raw: bool,
     dense_options: dict,
-    fuzzy: "bool | int" = False,
+    fuzzy: bool | int = False,
     prefix: bool = False,
-    language: "str | None" = None,
+    language: str | None = None,
 ):
     if query_text is None:
         stage = " (lexical stage)" if mode == "hybrid" else ""
@@ -206,8 +229,15 @@ def _batch_rank_one(
     if mode == "lexical":
         base_limit = rerank_depth if rerank_with else top_k
         ranked = lexical_rank(
-            index.conn, index._lexical, index._decode_payload, query_text,
-            limit=base_limit, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language,
+            index.conn,
+            index._lexical,
+            index._decode_payload,
+            query_text,
+            limit=base_limit,
+            raw=raw,
+            fuzzy=fuzzy,
+            prefix=prefix,
+            language=language,
             committed=index._committed_read,
         )
         if rerank_with:
@@ -216,8 +246,15 @@ def _batch_rank_one(
             )
         return ranked
     lexical = lexical_rank(
-        index.conn, index._lexical, index._decode_payload, query_text,
-        limit=candidate_limit, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language,
+        index.conn,
+        index._lexical,
+        index._decode_payload,
+        query_text,
+        limit=candidate_limit,
+        raw=raw,
+        fuzzy=fuzzy,
+        prefix=prefix,
+        language=language,
         committed=index._committed_read,
     )
     semantic = _semantic_rank(index, vectors=query_vectors, limit=candidate_limit, **dense_options)
@@ -240,13 +277,19 @@ def _semantic_batch(index, inputs, top_k: int, include_documents: bool, options:
         for query_id, _, query_vectors in inputs:
             ranked = _semantic_rank(index, vectors=query_vectors, limit=top_k, **options)
             run[query_id] = materialize_results(
-                index.conn, index._decode_payload, ranked, top_k, include_documents=include_documents
+                index.conn,
+                index._decode_payload,
+                ranked,
+                top_k,
+                include_documents=include_documents,
             )
         return run
-    return _matrix_batch(index, inputs, top_k, include_documents, precision, rerank, rerank_depth, nprobe)
+    return _matrix_batch(
+        index, inputs, top_k, include_documents, precision, rerank, rerank_depth, nprobe
+    )
 
 
-def _load_batch_matrices(index, precision: str, rerank: "str | None"):
+def _load_batch_matrices(index, precision: str, rerank: str | None):
     dim = require_vector_dim(index.conn, precision)
     if dim is None:
         return None
@@ -274,20 +317,32 @@ def _rerank_batch_hit(
     rerank_blob = resolve_query_blob(rerank, query_vectors, rerank_dim)
     first_stage_by_rowid = {
         rowid: score_value(precision, score)
-        for rowid, score in zip(first_stage_rowids, first_stage_scores)
+        for rowid, score in zip(first_stage_rowids, first_stage_scores, strict=True)
     }
-    rerank_rowids, rerank_scores = rerank_matrix.score_rowids(rerank_blob, first_stage_rowids, top_k)
+    rerank_rowids, rerank_scores = rerank_matrix.score_rowids(
+        rerank_blob, first_stage_rowids, top_k
+    )
     return [
-        (rowid, {first_stage_field: first_stage_by_rowid[rowid], rerank_field: score_value(rerank, score)})
-        for rowid, score in zip(rerank_rowids, rerank_scores)
+        (
+            rowid,
+            {
+                first_stage_field: first_stage_by_rowid[rowid],
+                rerank_field: score_value(rerank, score),
+            },
+        )
+        for rowid, score in zip(rerank_rowids, rerank_scores, strict=True)
     ]
 
 
-def _collect_batch_hits(batch, stage1_results, precision: str, rerank: "str | None", rerank_dim, rerank_matrix, top_k: int):
+def _collect_batch_hits(
+    batch, stage1_results, precision: str, rerank: str | None, rerank_dim, rerank_matrix, top_k: int
+):
     first_stage_field = SCORE_FIELD[precision]
     per_query = []
     needed_rowids = []
-    for (query_id, _, query_vectors), (first_stage_rowids, first_stage_scores) in zip(batch, stage1_results):
+    for (query_id, _, query_vectors), (first_stage_rowids, first_stage_scores) in zip(
+        batch, stage1_results, strict=True
+    ):
         if rerank:
             hits = _rerank_batch_hit(
                 query_vectors,
@@ -302,17 +357,25 @@ def _collect_batch_hits(batch, stage1_results, precision: str, rerank: "str | No
         else:
             hits = [
                 (rowid, {first_stage_field: score_value(precision, score)})
-                for rowid, score in zip(first_stage_rowids[:top_k], first_stage_scores[:top_k])
+                for rowid, score in zip(
+                    first_stage_rowids[:top_k], first_stage_scores[:top_k], strict=True
+                )
             ]
         per_query.append((query_id, hits))
         needed_rowids.extend(rowid for rowid, _ in hits)
     return per_query, needed_rowids
 
 
-def _build_batch_results(decode_payload, hits, docs_by_rowid: dict, include_documents: bool) -> "list[SearchResult]":
+def _build_batch_results(
+    decode_payload, hits, docs_by_rowid: dict, include_documents: bool
+) -> list[SearchResult]:
     if include_documents:
         return [
-            SearchResult(id=docs_by_rowid[rowid][0], document=decode_payload(docs_by_rowid[rowid][1]), **extra)
+            SearchResult(
+                id=docs_by_rowid[rowid][0],
+                document=decode_payload(docs_by_rowid[rowid][1]),
+                **extra,
+            )
             for rowid, extra in hits
             if rowid in docs_by_rowid
         ]
@@ -329,9 +392,9 @@ def _matrix_batch(
     top_k: int,
     include_documents: bool,
     precision: str,
-    rerank: "str | None",
+    rerank: str | None,
     rerank_depth: int,
-    nprobe: "int | None" = None,
+    nprobe: int | None = None,
 ) -> Run:
     if top_k < 0 or (rerank and rerank_depth < 0):
         raise ValueError("limit must be non-negative")
@@ -354,19 +417,21 @@ def _matrix_batch(
         )
         docs_by_rowid = documents_for_rowids(index.conn, needed_rowids, include_documents)
         for query_id, hits in per_query:
-            run[query_id] = _build_batch_results(index._decode_payload, hits, docs_by_rowid, include_documents)
+            run[query_id] = _build_batch_results(
+                index._decode_payload, hits, docs_by_rowid, include_documents
+            )
     return run
 
 
 def _semantic_rank(
     index,
-    query_text: "str | None" = None,
+    query_text: str | None = None,
     limit: int = 50,
     precision: str = "binary",
-    rerank: "str | None" = None,
+    rerank: str | None = None,
     rerank_depth: int = 200,
     vectors=None,
-    nprobe: "int | None" = None,
+    nprobe: int | None = None,
 ):
     if rerank == precision:
         raise ValueError(
@@ -376,9 +441,11 @@ def _semantic_rank(
         )
     if vectors is None:
         required = {precision, rerank} if rerank else {precision}
-        vectors, = resolve_query_vectors(index.conn, index._model, [(None, query_text)], required)
+        (vectors,) = resolve_query_vectors(index.conn, index._model, [(None, query_text)], required)
     if rerank and index._committed_read:
-        return _semantic_rerank_committed(index, precision, rerank, vectors, rerank_depth, limit, nprobe=nprobe)
+        return _semantic_rerank_committed(
+            index, precision, rerank, vectors, rerank_depth, limit, nprobe=nprobe
+        )
     first_stage_limit = rerank_depth if rerank else limit
     base_ranked = _vector_search(index, precision, vectors, first_stage_limit, nprobe=nprobe)
     if not rerank:
@@ -394,7 +461,7 @@ def _semantic_rerank_committed(
     rerank_depth: int,
     limit: int,
     *,
-    nprobe: "int | None" = None,
+    nprobe: int | None = None,
 ):
     if rerank_depth < 0 or limit < 0:
         raise ValueError("limit must be non-negative")
@@ -408,7 +475,7 @@ def _semantic_rerank_committed(
     rerank_blob = resolve_query_blob(rerank, vectors, rerank_dim)
     if not rerank_depth or not limit:
         return []
-    (first_stage_rowids, first_stage_scores), = index._matrix(precision, dim).search(
+    ((first_stage_rowids, first_stage_scores),) = index._matrix(precision, dim).search(
         [first_stage_blob], rerank_depth, workspace(index.conn), nprobe=nprobe
     )
     if not first_stage_rowids:
@@ -420,15 +487,18 @@ def _semantic_rerank_committed(
     rerank_field = SCORE_FIELD[rerank]
     first_stage_by_rowid = {
         rowid: score_value(precision, score)
-        for rowid, score in zip(first_stage_rowids, first_stage_scores)
+        for rowid, score in zip(first_stage_rowids, first_stage_scores, strict=True)
     }
     doc_ids_by_rowid = documents_for_rowids(index.conn, rerank_rowids, include_documents=False)
     return [
         (
             doc_ids_by_rowid[rowid],
-            {first_stage_field: first_stage_by_rowid[rowid], rerank_field: score_value(rerank, score)},
+            {
+                first_stage_field: first_stage_by_rowid[rowid],
+                rerank_field: score_value(rerank, score),
+            },
         )
-        for rowid, score in zip(rerank_rowids, rerank_scores)
+        for rowid, score in zip(rerank_rowids, rerank_scores, strict=True)
         if rowid in doc_ids_by_rowid
     ]
 
@@ -439,15 +509,17 @@ def _rerank_vector_candidates(
     rerank_with: str,
     limit: int,
     vectors=None,
-    query_text: "str | None" = None,
-    query_id: "str | None" = None,
+    query_text: str | None = None,
+    query_id: str | None = None,
 ):
     """Second-stage vector rerank over an ordered ``(doc_id, extra)`` candidate list."""
     if not base_ranked:
         return []
     base_extra = dict(base_ranked)
     if vectors is None:
-        vectors, = resolve_query_vectors(index.conn, index._model, [(query_id, query_text)], {rerank_with})
+        (vectors,) = resolve_query_vectors(
+            index.conn, index._model, [(query_id, query_text)], {rerank_with}
+        )
     reranked = _vector_search(index, rerank_with, vectors, limit, list(base_extra))
     return [(doc_id, {**base_extra[doc_id], **extra}) for doc_id, extra in reranked]
 
@@ -457,9 +529,9 @@ def _vector_search(
     precision: str,
     vectors: dict,
     limit: int,
-    candidate_ids: "list[str] | None" = None,
+    candidate_ids: list[str] | None = None,
     *,
-    nprobe: "int | None" = None,
+    nprobe: int | None = None,
 ):
     """Return the best matches at the requested precision, with their scores."""
     if limit < 0:
@@ -474,15 +546,19 @@ def _vector_search(
     if index._committed_read:
         matrix = index._matrix(precision, dim)
         if candidate_ids is None:
-            (rowids, scores), = matrix.search([query_blob], limit, workspace(index.conn), nprobe=nprobe)
+            ((rowids, scores),) = matrix.search(
+                [query_blob], limit, workspace(index.conn), nprobe=nprobe
+            )
         else:
             candidate_rowids = list(rowids_for_ids(index.conn, "documents", candidate_ids).values())
             rowids, scores = matrix.score_rowids(query_blob, candidate_rowids, limit)
         doc_ids_by_rowid = documents_for_rowids(index.conn, rowids, include_documents=False)
         return [
             (doc_ids_by_rowid[rowid], {score_field: score_value(precision, score)})
-            for rowid, score in zip(rowids, scores)
+            for rowid, score in zip(rowids, scores, strict=True)
             if rowid in doc_ids_by_rowid
         ]
-    rows = stream_candidate_scores(index.conn, f"vec_documents_{precision}", precision, query_blob, candidate_ids, limit)
+    rows = stream_candidate_scores(
+        index.conn, f"vec_documents_{precision}", precision, query_blob, candidate_ids, limit
+    )
     return [(doc_id, {score_field: score_value(precision, score)}) for doc_id, score in rows]

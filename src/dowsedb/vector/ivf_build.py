@@ -1,4 +1,5 @@
 """Spherical e-means clustering and SIMD block packing for IVF float vector sidecars."""
+
 from __future__ import annotations
 
 import math
@@ -20,7 +21,7 @@ def cluster_count_for_corpus(document_count: int) -> int:
     """Choose the IVF cluster count for *document_count*, or 0 below the IVF threshold."""
     if document_count < IVF_MIN_DOCS:
         return 0
-    return min(4096, max(32, min(document_count // 128, int(round(1.6 * math.sqrt(document_count))))))
+    return min(4096, max(32, min(document_count // 128, round(1.6 * math.sqrt(document_count)))))
 
 
 @njit(cache=True)
@@ -39,9 +40,18 @@ def _compute_centroid_alignments(unit_vectors, unit_centroids, cluster_labels):
 
 @njit(inline="always")
 def _pack_block(
-    rows, norms, sorted_order, sorted_alignments, scales_f64,
-    packed_blocks, block_positions, block_lengths, block_bounds,
-    block_index, order_start, valid_lanes,
+    rows,
+    norms,
+    sorted_order,
+    sorted_alignments,
+    scales_f64,
+    packed_blocks,
+    block_positions,
+    block_lengths,
+    block_bounds,
+    block_index,
+    order_start,
+    valid_lanes,
 ):
     """Quantize up to 64 cluster rows into one transposed SIMD block and store cap bounds."""
     dimension_count = rows.shape[1]
@@ -73,8 +83,18 @@ def _pack_block(
 
 @njit(inline="always")
 def _pack_cluster(
-    rows, norms, sorted_order, sorted_alignments, cluster_doc_offsets, cluster_block_offsets,
-    scales_f64, packed_blocks, block_positions, block_lengths, block_bounds, cluster_index,
+    rows,
+    norms,
+    sorted_order,
+    sorted_alignments,
+    cluster_doc_offsets,
+    cluster_block_offsets,
+    scales_f64,
+    packed_blocks,
+    block_positions,
+    block_lengths,
+    block_bounds,
+    cluster_index,
 ):
     doc_start = cluster_doc_offsets[cluster_index]
     doc_stop = cluster_doc_offsets[cluster_index + 1]
@@ -87,33 +107,80 @@ def _pack_cluster(
         local_start = local_block * PACKED_ROWS
         valid_lanes = min(cluster_size, local_start + PACKED_ROWS) - local_start
         _pack_block(
-            rows, norms, sorted_order, sorted_alignments, scales_f64,
-            packed_blocks, block_positions, block_lengths, block_bounds,
-            first_block + local_block, doc_start + local_start, valid_lanes,
+            rows,
+            norms,
+            sorted_order,
+            sorted_alignments,
+            scales_f64,
+            packed_blocks,
+            block_positions,
+            block_lengths,
+            block_bounds,
+            first_block + local_block,
+            doc_start + local_start,
+            valid_lanes,
         )
 
 
 @njit(cache=True)
 def _pack_clusters_serial(
-    rows, norms, sorted_order, sorted_alignments, cluster_doc_offsets, cluster_block_offsets,
-    scales_f64, packed_blocks, block_positions, block_lengths, block_bounds,
+    rows,
+    norms,
+    sorted_order,
+    sorted_alignments,
+    cluster_doc_offsets,
+    cluster_block_offsets,
+    scales_f64,
+    packed_blocks,
+    block_positions,
+    block_lengths,
+    block_bounds,
 ):
     for cluster_index in range(len(cluster_doc_offsets) - 1):
         _pack_cluster(
-            rows, norms, sorted_order, sorted_alignments, cluster_doc_offsets, cluster_block_offsets,
-            scales_f64, packed_blocks, block_positions, block_lengths, block_bounds, cluster_index,
+            rows,
+            norms,
+            sorted_order,
+            sorted_alignments,
+            cluster_doc_offsets,
+            cluster_block_offsets,
+            scales_f64,
+            packed_blocks,
+            block_positions,
+            block_lengths,
+            block_bounds,
+            cluster_index,
         )
 
 
 @njit(cache=True, parallel=True)
 def _pack_clusters_parallel(
-    rows, norms, sorted_order, sorted_alignments, cluster_doc_offsets, cluster_block_offsets,
-    scales_f64, packed_blocks, block_positions, block_lengths, block_bounds,
+    rows,
+    norms,
+    sorted_order,
+    sorted_alignments,
+    cluster_doc_offsets,
+    cluster_block_offsets,
+    scales_f64,
+    packed_blocks,
+    block_positions,
+    block_lengths,
+    block_bounds,
 ):
     for cluster_index in prange(len(cluster_doc_offsets) - 1):
         _pack_cluster(
-            rows, norms, sorted_order, sorted_alignments, cluster_doc_offsets, cluster_block_offsets,
-            scales_f64, packed_blocks, block_positions, block_lengths, block_bounds, cluster_index,
+            rows,
+            norms,
+            sorted_order,
+            sorted_alignments,
+            cluster_doc_offsets,
+            cluster_block_offsets,
+            scales_f64,
+            packed_blocks,
+            block_positions,
+            block_lengths,
+            block_bounds,
+            cluster_index,
         )
 
 
@@ -156,10 +223,16 @@ def _assign_documents_to_clusters(rows, norms, centroids, memory_budget):
     chunk_rows = max(4096, memory_budget // (dimension_count * 8 + len(centroids) * 4 + 16))
     for start in range(0, document_count, chunk_rows):
         stop = min(document_count, start + chunk_rows)
-        unit_chunk = np.ascontiguousarray(rows[start:stop].astype(np.float64) / norms[start:stop, None])
-        chunk_labels = np.argmax(unit_chunk.astype(np.float32) @ centroids.T, axis=1).astype(np.int32)
+        unit_chunk = np.ascontiguousarray(
+            rows[start:stop].astype(np.float64) / norms[start:stop, None]
+        )
+        chunk_labels = np.argmax(unit_chunk.astype(np.float32) @ centroids.T, axis=1).astype(
+            np.int32
+        )
         labels[start:stop] = chunk_labels
-        alignments[start:stop] = _compute_centroid_alignments(unit_chunk, unit_centroids, chunk_labels)
+        alignments[start:stop] = _compute_centroid_alignments(
+            unit_chunk, unit_centroids, chunk_labels
+        )
     return labels, alignments
 
 
@@ -178,7 +251,9 @@ def build_ivf_files(rows, norms, coordinate_peaks, directory, memory_budget, pre
     document_count, dimension_count = rows.shape
     cluster_count = cluster_count_for_corpus(document_count)
     rng = np.random.default_rng(0)
-    sample_count = min(document_count, max(_MIN_TRAINING_SAMPLES, cluster_count * _SAMPLES_PER_CLUSTER))
+    sample_count = min(
+        document_count, max(_MIN_TRAINING_SAMPLES, cluster_count * _SAMPLES_PER_CLUSTER)
+    )
     sample_indices = np.sort(rng.choice(document_count, size=sample_count, replace=False))
     sample_vectors = np.ascontiguousarray(
         (rows[sample_indices].astype(np.float64) / norms[sample_indices, None]).astype(np.float32)
@@ -199,10 +274,16 @@ def build_ivf_files(rows, norms, coordinate_peaks, directory, memory_budget, pre
 
     scales = np.maximum((coordinate_peaks / 127.0).astype(np.float32), np.finfo(np.float32).tiny)
     packed_blocks = np.lib.format.open_memmap(
-        directory / f"{prefix}-i8.npy", mode="w+", dtype=np.int8, shape=(total_blocks, dimension_count, PACKED_ROWS)
+        directory / f"{prefix}-i8.npy",
+        mode="w+",
+        dtype=np.int8,
+        shape=(total_blocks, dimension_count, PACKED_ROWS),
     )
     block_positions = np.lib.format.open_memmap(
-        directory / f"{prefix}-pos.npy", mode="w+", dtype=np.int32, shape=(total_blocks, PACKED_ROWS)
+        directory / f"{prefix}-pos.npy",
+        mode="w+",
+        dtype=np.int32,
+        shape=(total_blocks, PACKED_ROWS),
     )
     block_lengths = np.lib.format.open_memmap(
         directory / f"{prefix}-blen.npy", mode="w+", dtype=np.uint8, shape=(total_blocks,)
@@ -210,12 +291,33 @@ def build_ivf_files(rows, norms, coordinate_peaks, directory, memory_budget, pre
     block_bounds = np.lib.format.open_memmap(
         directory / f"{prefix}-bounds.npy", mode="w+", dtype=np.float32, shape=(total_blocks, 2)
     )
-    pack_fn = _pack_clusters_parallel if parallel_enabled(document_count * dimension_count, _PAR_PACK_OPS) else _pack_clusters_serial
+    pack_fn = (
+        _pack_clusters_parallel
+        if parallel_enabled(document_count * dimension_count, _PAR_PACK_OPS)
+        else _pack_clusters_serial
+    )
     pack_fn(
-        rows, norms, sorted_order, alignments[sorted_order], cluster_doc_offsets, cluster_block_offsets,
-        scales.astype(np.float64), packed_blocks, block_positions, block_lengths, block_bounds,
+        rows,
+        norms,
+        sorted_order,
+        alignments[sorted_order],
+        cluster_doc_offsets,
+        cluster_block_offsets,
+        scales.astype(np.float64),
+        packed_blocks,
+        block_positions,
+        block_lengths,
+        block_bounds,
     )
     np.save(directory / f"{prefix}-scales.npy", scales)
     np.save(directory / f"{prefix}-centroids.npy", centroids)
     np.save(directory / f"{prefix}-clusters.npy", cluster_block_offsets)
-    return packed_blocks, scales, block_positions, block_lengths, centroids, cluster_block_offsets, block_bounds
+    return (
+        packed_blocks,
+        scales,
+        block_positions,
+        block_lengths,
+        centroids,
+        cluster_block_offsets,
+        block_bounds,
+    )

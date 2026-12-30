@@ -33,7 +33,10 @@ def test_backend_validation_and_missing_libsql(tmp_path, monkeypatch):
 
     assert sqlite_store.sidecar_root("libsql://demo.turso.io") is None
     assert sqlite_store.sidecar_root("https://demo.turso.io") is None
-    assert sqlite_store.sidecar_root("libsql://demo.turso.io", tmp_path / "cache") == (tmp_path / "cache").resolve()
+    assert (
+        sqlite_store.sidecar_root("libsql://demo.turso.io", tmp_path / "cache")
+        == (tmp_path / "cache").resolve()
+    )
 
     monkeypatch.setitem(sys.modules, "libsql", None)
     with pytest.raises(ImportError, match=r"dowsedb\[libsql\]"):
@@ -57,9 +60,8 @@ def test_injected_connection_preserves_caller_ownership():
 
 
 def test_sync_requires_syncable_connection_and_clears_cache():
-    with Index.open(":memory:") as idx:
-        with pytest.raises(NotImplementedError):
-            idx.sync()
+    with Index.open(":memory:") as idx, pytest.raises(NotImplementedError):
+        idx.sync()
 
     class _SyncProxy:
         def __init__(self, inner):
@@ -94,7 +96,16 @@ def test_sync_requires_syncable_connection_and_clears_cache():
 
 def test_cli_rejects_sync_args_without_libsql_backend(tmp_path):
     with pytest.raises(SystemExit, match="--backend libsql"):
-        cli.main(["search", "cats", "--db", str(tmp_path / "x.db"), "--sync-url", "libsql://example.turso.io"])
+        cli.main(
+            [
+                "search",
+                "cats",
+                "--db",
+                str(tmp_path / "x.db"),
+                "--sync-url",
+                "libsql://example.turso.io",
+            ]
+        )
     with pytest.raises(SystemExit, match="--backend libsql"):
         cli.main(["search", "cats", "--db", str(tmp_path / "x.db"), "--auth-token", "tok"])
 
@@ -104,7 +115,11 @@ def test_libsql_end_to_end_and_sqlite_parity(tmp_path):
 
     docs = _sample_docs()
     queries = [{"id": "q0", "text": "cats and dogs", "emb": docs[0]["emb"]}]
-    store_all = dict(store_int4_embeddings=True, store_int8_embeddings=True, store_full_embeddings=True)
+    store_all = {
+        "store_int4_embeddings": True,
+        "store_int8_embeddings": True,
+        "store_full_embeddings": True,
+    }
 
     ref_path = tmp_path / "ref.db"
     lib_path = tmp_path / "lib.db"
@@ -129,15 +144,19 @@ def test_libsql_end_to_end_and_sqlite_parity(tmp_path):
             assert idx.batch_search(mode="semantic", precision=precision) == ref.batch_search(
                 mode="semantic", precision=precision
             )
-        assert idx.batch_search(mode="semantic", precision="binary", rerank=True) == ref.batch_search(
+        assert idx.batch_search(
             mode="semantic", precision="binary", rerank=True
+        ) == ref.batch_search(mode="semantic", precision="binary", rerank=True)
+        assert idx.batch_search(mode="hybrid", rerank=True) == ref.batch_search(
+            mode="hybrid", rerank=True
         )
-        assert idx.batch_search(mode="hybrid", rerank=True) == ref.batch_search(mode="hybrid", rerank=True)
 
         # Uncommitted transaction streaming path works on libsql cursors.
         idx.conn.execute("BEGIN")
         try:
-            hits = idx.search("", query_embedding=docs[0]["emb"], mode="semantic", precision="int16", top_k=3)
+            hits = idx.search(
+                "", query_embedding=docs[0]["emb"], mode="semantic", precision="int16", top_k=3
+            )
             assert hits[0].id == "d0"
         finally:
             idx.conn.rollback()
@@ -158,11 +177,18 @@ def test_libsql_readonly_cross_backend_and_optimize(tmp_path):
     with Index.open(db_path, backend="libsql") as idx:
         idx.index_documents(docs)
         idx.optimize()
-        expected = idx.search("cats dogs", query_embedding=docs[0]["emb"], mode="hybrid", rerank=True)
+        expected = idx.search(
+            "cats dogs", query_embedding=docs[0]["emb"], mode="hybrid", rerank=True
+        )
 
     for backend in ("libsql", "sqlite"):
         with Index.open(db_path, backend=backend, readonly=True) as reader:
-            assert reader.search("cats dogs", query_embedding=docs[0]["emb"], mode="hybrid", rerank=True) == expected
+            assert (
+                reader.search(
+                    "cats dogs", query_embedding=docs[0]["emb"], mode="hybrid", rerank=True
+                )
+                == expected
+            )
             with pytest.raises(sqlite3.OperationalError):
                 reader.update_metadata({"d0": {"tag": "x"}})
             with pytest.raises(sqlite3.OperationalError):
@@ -191,13 +217,21 @@ def test_libsql_injected_connection_and_cli(tmp_path, capsys):
         raw.close()
 
     docs_jsonl = tmp_path / "docs.jsonl"
-    docs_jsonl.write_text(json.dumps({"id": "d1", "text": "turso replica search", "emb": _vec(1)}) + "\n")
+    docs_jsonl.write_text(
+        json.dumps({"id": "d1", "text": "turso replica search", "emb": _vec(1)}) + "\n"
+    )
     cli_db = tmp_path / "cli_libsql.db"
-    assert cli.main(["index", "--db", str(cli_db), "--backend", "libsql", "--documents", str(docs_jsonl)]) == 0
+    assert (
+        cli.main(
+            ["index", "--db", str(cli_db), "--backend", "libsql", "--documents", str(docs_jsonl)]
+        )
+        == 0
+    )
     assert cli.main(["optimize", "--db", str(cli_db), "--backend", "libsql"]) == 0
     assert cli.main(["search", "replica", "--db", str(cli_db), "--backend", "libsql"]) == 0
     results = json.loads(capsys.readouterr().out)
-    assert results and results[0]["id"] == "d1"
+    assert results
+    assert results[0]["id"] == "d1"
 
 
 def test_libsql_closed_conn_atomicity_and_concurrent_writers(tmp_path):
@@ -209,12 +243,11 @@ def test_libsql_closed_conn_atomicity_and_concurrent_writers(tmp_path):
     db_path = tmp_path / "lib_atomic.db"
     with Index.open(db_path, backend="libsql", wal=True) as idx:
         idx.index_documents([{"id": "x", "text": "baseline", "emb": _vec(0)}])
-        with pytest.raises(RuntimeError):
-            with idx.batch():
-                idx.update_metadata({"x": {"reviewed": True}})
-                idx.index_documents([{"id": "y", "text": "ghost token", "emb": _vec(1)}])
-                assert [r.id for r in idx.search("ghost", mode="lexical")] == ["y"]
-                raise RuntimeError("abort")
+        with pytest.raises(RuntimeError, match="abort"), idx.batch():  # noqa: PT012
+            idx.update_metadata({"x": {"reviewed": True}})
+            idx.index_documents([{"id": "y", "text": "ghost token", "emb": _vec(1)}])
+            assert [r.id for r in idx.search("ghost", mode="lexical")] == ["y"]
+            raise RuntimeError("abort")
         assert "reviewed" not in idx.documents["x"]
         assert "y" not in idx.documents
         assert idx.search("ghost", mode="lexical") == []
@@ -243,7 +276,9 @@ def test_libsql_closed_conn_atomicity_and_concurrent_writers(tmp_path):
     def _worker(prefix: str):
         with Index.open(conc_path, backend="libsql", wal=True) as w:
             for i in range(6):
-                w.index_documents([{"id": f"{prefix}_{i}", "text": f"{prefix} doc {i}", "emb": _vec(i)}])
+                w.index_documents(
+                    [{"id": f"{prefix}_{i}", "text": f"{prefix} doc {i}", "emb": _vec(i)}]
+                )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(_worker, "a")

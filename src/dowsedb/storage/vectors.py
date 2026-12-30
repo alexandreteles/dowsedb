@@ -1,4 +1,5 @@
 """SQLite vector table helpers and batch embedding encoders."""
+
 from __future__ import annotations
 
 import sqlite3
@@ -7,15 +8,17 @@ import numpy as np
 
 
 def metadata(conn) -> None:
-    conn.execute("CREATE TABLE IF NOT EXISTS dowse_vectors(name TEXT PRIMARY KEY, dim INTEGER NOT NULL)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS dowse_vectors(name TEXT PRIMARY KEY, dim INTEGER NOT NULL)"
+    )
 
 
-def vector_dimension(conn, table: str) -> "int | None":
+def vector_dimension(conn, table: str) -> int | None:
     row = conn.execute("SELECT dim FROM dowse_vectors WHERE name=?", (table,)).fetchone()
     return row[0] if row else None
 
 
-def encode_batch(matrix: np.ndarray, precision: str) -> "list[bytes]":
+def encode_batch(matrix: np.ndarray, precision: str) -> list[bytes]:
     """Encode a validated 2-D float32 vector matrix into per-row SQLite BLOBs."""
     if precision == "binary":
         encoded = np.packbits(matrix > 0, axis=1, bitorder="little")
@@ -35,7 +38,7 @@ def encode_batch(matrix: np.ndarray, precision: str) -> "list[bytes]":
         encoded = np.ascontiguousarray(matrix, dtype=np.float32)
     raw = memoryview(encoded).cast("B")
     stride = encoded.shape[1] * encoded.dtype.itemsize
-    return [bytes(raw[offset:offset + stride]) for offset in range(0, len(raw), stride)]
+    return [bytes(raw[offset : offset + stride]) for offset in range(0, len(raw), stride)]
 
 
 def encode(vector: np.ndarray, precision: str) -> bytes:
@@ -74,7 +77,9 @@ def batch_matrix(rows) -> tuple[int, np.ndarray]:
     matrix = np.empty((len(rows), dim), dtype=np.float32)
     for index, (_, vector) in enumerate(rows):
         if vector.ndim != 1 or not 1 <= vector.size <= 8192:
-            raise ValueError("Expected a finite, one-dimensional embedding with 1 to 8192 components")
+            raise ValueError(
+                "Expected a finite, one-dimensional embedding with 1 to 8192 components"
+            )
         if vector.size != dim:
             raise sqlite3.OperationalError("Dimension mismatch within embedding batch")
         matrix[index] = vector

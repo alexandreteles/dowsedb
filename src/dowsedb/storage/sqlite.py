@@ -1,10 +1,11 @@
 """SQLite schema setup, transaction helpers, JSON decoding, and rowid lookups."""
+
 from __future__ import annotations
 
 import json
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import wraps
 from itertools import count
 from pathlib import Path
@@ -20,7 +21,7 @@ _LOG_WINDOW_VERSIONS = 512
 _SAVEPOINT_SEQ = count(1)
 
 
-def is_memory_db(db_path: "str | Path | None") -> bool:
+def is_memory_db(db_path: str | Path | None) -> bool:
     """Return True when *db_path* refers to an in-memory SQLite database."""
     if db_path is None:
         return False
@@ -28,14 +29,14 @@ def is_memory_db(db_path: "str | Path | None") -> bool:
     return raw == ":memory:" or raw.startswith("file::memory:")
 
 
-def is_remote_db(db_path: "str | Path | None") -> bool:
+def is_remote_db(db_path: str | Path | None) -> bool:
     """Return True when *db_path* is a remote libSQL URL rather than a local filesystem path."""
     if db_path is None:
         return False
     return str(db_path).lower().startswith(_REMOTE_SCHEMES)
 
 
-def sidecar_root(db_path: "str | Path | None", cache_dir: "str | Path | None" = None) -> "Path | None":
+def sidecar_root(db_path: str | Path | None, cache_dir: str | Path | None = None) -> Path | None:
     """Return the unified rebuildable sidecar directory (``<db>.dowse`` or *cache_dir*), or ``None``."""
     if is_memory_db(db_path):
         if cache_dir is not None:
@@ -49,7 +50,7 @@ def sidecar_root(db_path: "str | Path | None", cache_dir: "str | Path | None" = 
 
 
 def connect(
-    db_path: "str | Path",
+    db_path: str | Path,
     *,
     backend: str = "sqlite",
     readonly: bool = False,
@@ -85,7 +86,7 @@ def is_closed_connection_error(exc: BaseException) -> bool:
     return type(exc).__name__ == "PanicException" and type(exc).__module__ == "pyo3_runtime"
 
 
-def conn_in_transaction(conn) -> "bool | None":
+def conn_in_transaction(conn) -> bool | None:
     """Return ``conn.in_transaction``, or ``None`` if *conn* is closed or unusable."""
     try:
         return bool(conn.in_transaction)
@@ -115,7 +116,7 @@ def connection_stamp(conn) -> tuple[int, int]:
     """Return ``(data_version, total_changes)`` in a single query."""
     changes = getattr(conn, "total_changes", None)
     if changes is not None:
-        data_version, = conn.execute("PRAGMA data_version").fetchone()
+        (data_version,) = conn.execute("PRAGMA data_version").fetchone()
         return data_version, changes
     return conn.execute(
         "SELECT (SELECT data_version FROM pragma_data_version), total_changes()"
@@ -131,7 +132,7 @@ def iter_cursor(cursor, batch_size: int = 1000):
 def chunks(values, size: int = 900):
     """Yield slices of *values* sized safely below SQLite's bound-parameter limit."""
     for start in range(0, len(values), size):
-        yield values[start:start + size]
+        yield values[start : start + size]
 
 
 @contextmanager
@@ -148,10 +149,8 @@ def savepoint(conn: sqlite3.Connection, *, immediate: bool = False):
             yield
         except BaseException:
             if conn.in_transaction:
-                try:
+                with suppress(sqlite3.OperationalError, ValueError):
                     conn.execute("ROLLBACK")
-                except (sqlite3.OperationalError, ValueError):
-                    pass
             raise
         else:
             conn.execute("COMMIT")
@@ -176,6 +175,7 @@ def savepoint(conn: sqlite3.Connection, *, immediate: bool = False):
 
 def read_transaction(method):
     """Run an Index method inside a consistent committed-read savepoint when not already in a transaction."""
+
     @wraps(method)
     def read(self, *args, **kwargs):
         if self.conn.in_transaction:
@@ -189,6 +189,7 @@ def read_transaction(method):
                 return method(self, *args, **kwargs)
             finally:
                 self._committed_read = False
+
     return read
 
 
@@ -213,9 +214,12 @@ def json_decoder():
 
 
 def table_exists(conn: sqlite3.Connection, name: str) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
-    ).fetchone() is not None
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone()
+        is not None
+    )
 
 
 def _schema_ready(conn) -> bool:
@@ -256,11 +260,20 @@ def create_tables(conn: sqlite3.Connection) -> None:
             "(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, "
             "text_field TEXT NOT NULL DEFAULT 'text')"
         )
-        conn.execute("CREATE TABLE IF NOT EXISTS dowse_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('index_id', ?)", (uuid.uuid4().hex,))
-        conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('lexical_version', '0')")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS dowse_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('index_id', ?)",
+            (uuid.uuid4().hex,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('lexical_version', '0')"
+        )
         conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('vector_version', '0')")
-        conn.execute("INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('vector_log_floor', '0')")
+        conn.execute(
+            "INSERT OR IGNORE INTO dowse_meta (key, value) VALUES ('vector_log_floor', '0')"
+        )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS dowse_vector_log "
             "(version INTEGER NOT NULL, rowid INTEGER NOT NULL, PRIMARY KEY (version, rowid))"
@@ -268,7 +281,7 @@ def create_tables(conn: sqlite3.Connection) -> None:
         vectors.metadata(conn)
 
 
-def lexical_config(conn) -> "str | None":
+def lexical_config(conn) -> str | None:
     if not table_exists(conn, "dowse_meta"):
         return None
     row = conn.execute("SELECT value FROM dowse_meta WHERE key = 'lexical_config'").fetchone()
@@ -291,7 +304,9 @@ def set_lexical_config(conn, config_json: str, *, overwrite: bool = True) -> Non
 
 
 def _has_lang_field_column(conn) -> bool:
-    return any(row[1] == "lang_field" for row in conn.execute("PRAGMA table_info(documents)").fetchall())
+    return any(
+        row[1] == "lang_field" for row in conn.execute("PRAGMA table_info(documents)").fetchall()
+    )
 
 
 def _meta_int(conn, key: str, default: int = 0) -> int:
@@ -341,7 +356,10 @@ def record_vector_changes(conn, rowids) -> int:
     unique_rowids = list(dict.fromkeys(int(rowid) for rowid in rowids))
     if len(unique_rowids) > _LOG_BATCH_LIMIT:
         conn.execute("DELETE FROM dowse_vector_log WHERE version < ?", (next_version,))
-        conn.execute("INSERT OR REPLACE INTO dowse_vector_log (version, rowid) VALUES (?, -1)", (next_version,))
+        conn.execute(
+            "INSERT OR REPLACE INTO dowse_vector_log (version, rowid) VALUES (?, -1)",
+            (next_version,),
+        )
         _set_meta(conn, "vector_log_floor", str(next_version))
         return next_version
     conn.executemany(
@@ -355,7 +373,9 @@ def record_vector_changes(conn, rowids) -> int:
     return next_version
 
 
-def vector_delta_rowids(conn, base_version: int, current_version: int, max_rows: int) -> "list[int] | None":
+def vector_delta_rowids(
+    conn, base_version: int, current_version: int, max_rows: int
+) -> list[int] | None:
     """Return distinct modified rowids in ``(base_version, current_version]``, or ``None`` if rebuild needed."""
     if base_version == current_version:
         return []
@@ -385,7 +405,11 @@ def iter_document_texts(conn, decode_payload):
             decoded = decode_payload(payload)
             value = decoded.get(field)
             lang_value = decoded.get(lang_field) if lang_field else None
-            yield doc_id, "" if value is None else str(value), None if lang_value is None else str(lang_value)
+            yield (
+                doc_id,
+                "" if value is None else str(value),
+                None if lang_value is None else str(lang_value),
+            )
         return
     cursor = conn.execute("SELECT id, payload, text_field FROM documents")
     for doc_id, payload, field in iter_cursor(cursor):
@@ -393,7 +417,7 @@ def iter_document_texts(conn, decode_payload):
         yield doc_id, "" if value is None else str(value), None
 
 
-def document_metadata_row(conn, doc_id: str, decode_payload) -> "tuple[dict, str, str]":
+def document_metadata_row(conn, doc_id: str, decode_payload) -> tuple[dict, str, str]:
     """Fetch ``(payload_dict, text_field, lang_field)`` for *doc_id*, raising ``KeyError`` if absent."""
     if _has_lang_field_column(conn):
         row = conn.execute(
@@ -410,12 +434,18 @@ def document_metadata_row(conn, doc_id: str, decode_payload) -> "tuple[dict, str
     return decode_payload(row[0]), row[1], ""
 
 
-def document_texts_for_ids(conn, doc_ids: "list[str]", decode_payload) -> "dict[str, tuple[dict, str, str | None]]":
+def document_texts_for_ids(
+    conn, doc_ids: list[str], decode_payload
+) -> dict[str, tuple[dict, str, str | None]]:
     """Fetch decoded ``(payload_dict, indexed_text, doc_lang)`` for *doc_ids*."""
-    result: dict[str, tuple[dict, str, "str | None"]] = {}
+    result: dict[str, tuple[dict, str, str | None]] = {}
     unique_ids = list(dict.fromkeys(doc_ids))
     has_lang = _has_lang_field_column(conn)
-    select = "SELECT id, payload, text_field, lang_field FROM documents" if has_lang else "SELECT id, payload, text_field FROM documents"
+    select = (
+        "SELECT id, payload, text_field, lang_field FROM documents"
+        if has_lang
+        else "SELECT id, payload, text_field FROM documents"
+    )
     for group in chunks(unique_ids):
         placeholders = ",".join("?" for _ in group)
         rows = conn.execute(f"{select} WHERE id IN ({placeholders})", group).fetchall()
@@ -428,16 +458,22 @@ def document_texts_for_ids(conn, doc_ids: "list[str]", decode_payload) -> "dict[
             decoded = decode_payload(payload)
             value = decoded.get(field)
             lang_value = decoded.get(lang_field) if lang_field else None
-            result[doc_id] = (decoded, "" if value is None else str(value), None if lang_value is None else str(lang_value))
+            result[doc_id] = (
+                decoded,
+                "" if value is None else str(value),
+                None if lang_value is None else str(lang_value),
+            )
     return result
 
 
-def rowids_for_ids(conn: sqlite3.Connection, collection: str, ids: "list[str]") -> "dict[str, int]":
+def rowids_for_ids(conn: sqlite3.Connection, collection: str, ids: list[str]) -> dict[str, int]:
     string_ids = [str(item_id) for item_id in ids]
     rowids: dict[str, int] = {}
     for group in chunks(string_ids):
         placeholders = ",".join("?" for _ in group)
-        cursor = conn.execute(f"SELECT id, rowid FROM {collection} WHERE id IN ({placeholders})", group)
+        cursor = conn.execute(
+            f"SELECT id, rowid FROM {collection} WHERE id IN ({placeholders})", group
+        )
         rowids.update(cursor.fetchall())
     return rowids
 
@@ -447,7 +483,11 @@ def documents_for_rowids(conn: sqlite3.Connection, rowids, include_documents: bo
     result = {}
     if not unique_rowids:
         return result
-    select = "SELECT rowid, id, payload FROM documents" if include_documents else "SELECT rowid, id FROM documents"
+    select = (
+        "SELECT rowid, id, payload FROM documents"
+        if include_documents
+        else "SELECT rowid, id FROM documents"
+    )
     for group in chunks(unique_rowids):
         placeholders = ",".join("?" for _ in group)
         rows = conn.execute(f"{select} WHERE rowid IN ({placeholders})", group).fetchall()
@@ -461,15 +501,17 @@ def documents_for_rowids(conn: sqlite3.Connection, rowids, include_documents: bo
 
 def store_query_text_field(conn: sqlite3.Connection, field: str, ids) -> None:
     # Materialize list: libsql.Connection.executemany rejects generators.
-    conn.executemany("UPDATE queries SET text_field=? WHERE id=?", [(field, query_id) for query_id in ids])
+    conn.executemany(
+        "UPDATE queries SET text_field=? WHERE id=?", [(field, query_id) for query_id in ids]
+    )
 
 
 def stored_query_texts(
     conn: sqlite3.Connection,
-    query_ids: "list[str]",
+    query_ids: list[str],
     decode_payload,
-) -> "dict[str, str | None]":
-    texts: dict[str, "str | None"] = {}
+) -> dict[str, str | None]:
+    texts: dict[str, str | None] = {}
     for group in chunks(query_ids):
         placeholders = ",".join("?" for _ in group)
         rows = conn.execute(

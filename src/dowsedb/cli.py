@@ -34,9 +34,9 @@ from pathlib import Path
 from .core import Index, SearchResult, SentenceEmbedding
 
 
-def _env(name: str, default: "str | None" = None) -> "str | None":
+def _env(name: str, default: str | None = None) -> str | None:
     value = os.environ.get(name)
-    return value if value else default
+    return value or default
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -75,7 +75,9 @@ def _result_to_dict(result: SearchResult) -> dict:
 
 
 def _print_results(results) -> None:
-    print(json.dumps([_result_to_dict(r) for r in results], ensure_ascii=False, indent=2, default=str))
+    print(
+        json.dumps([_result_to_dict(r) for r in results], ensure_ascii=False, indent=2, default=str)
+    )
 
 
 def _open_index(args: argparse.Namespace, *, attach_model: bool = True) -> Index:
@@ -114,15 +116,16 @@ def _open_index(args: argparse.Namespace, *, attach_model: bool = True) -> Index
 # Subcommands
 # ===========================================================================
 
+
 def _index_files(index, args, documents, queries):
-    options = dict(
-        text_field=args.text_field,
-        embedding_field=args.embedding_field,
-        store_int16_embeddings=args.store_int16,
-        store_int8_embeddings=args.store_int8,
-        store_int4_embeddings=args.store_int4,
-        store_full_embeddings=args.store_full,
-    )
+    options = {
+        "text_field": args.text_field,
+        "embedding_field": args.embedding_field,
+        "store_int16_embeddings": args.store_int16,
+        "store_int8_embeddings": args.store_int8,
+        "store_int4_embeddings": args.store_int4,
+        "store_full_embeddings": args.store_full,
+    }
     if documents:
         print(f"dowsedb: indexing documents from {documents} -> {args.db}", file=sys.stderr)
         index.index_documents(
@@ -152,11 +155,19 @@ def cmd_optimize(args: argparse.Namespace) -> int:
 
 
 def _search_options(args: argparse.Namespace) -> dict:
-    return dict(
-        mode=args.mode, top_k=args.top_k, rerank=args.rerank, precision=args.precision,
-        rerank_depth=args.rerank_depth, candidate_limit=args.candidate_limit, rrf_k=args.rrf_k,
-        nprobe=args.nprobe, fuzzy=args.fuzzy, prefix=args.prefix, language=args.query_language,
-    )
+    return {
+        "mode": args.mode,
+        "top_k": args.top_k,
+        "rerank": args.rerank,
+        "precision": args.precision,
+        "rerank_depth": args.rerank_depth,
+        "candidate_limit": args.candidate_limit,
+        "rrf_k": args.rrf_k,
+        "nprobe": args.nprobe,
+        "fuzzy": args.fuzzy,
+        "prefix": args.prefix,
+        "language": args.query_language,
+    }
 
 
 def cmd_search(args: argparse.Namespace) -> int:
@@ -174,7 +185,10 @@ def cmd_batch_search(args: argparse.Namespace) -> int:
 
 def _run_batch_search(index: Index, args: argparse.Namespace):
     if len(index.queries) == 0:
-        print(f"dowsedb: index {args.db!r} has no stored queries -- nothing to batch-search", file=sys.stderr)
+        print(
+            f"dowsedb: index {args.db!r} has no stored queries -- nothing to batch-search",
+            file=sys.stderr,
+        )
         return None
     print(
         f"dowsedb: batch-searching {len(index.queries)} stored queries "
@@ -225,35 +239,46 @@ def cmd_auto(args: argparse.Namespace) -> int:
 # argparse wiring
 # ===========================================================================
 
+
 def _add_db_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--db", default=_env("DOWSEDB_DB", "index.db"),
+        "--db",
+        default=_env("DOWSEDB_DB", "index.db"),
         help="Path to the SQLite index file (env: DOWSEDB_DB; default: %(default)s)",
     )
     parser.add_argument(
-        "--cache-dir", default=_env("DOWSEDB_CACHE_DIR"),
+        "--cache-dir",
+        default=_env("DOWSEDB_CACHE_DIR"),
         help="Optional override directory for rebuildable Tantivy and vector sidecars "
-             "(default: <db>.dowse; env: DOWSEDB_CACHE_DIR)",
+        "(default: <db>.dowse; env: DOWSEDB_CACHE_DIR)",
     )
     parser.add_argument(
-        "--backend", choices=["sqlite", "libsql"], default=_env("DOWSEDB_BACKEND", "sqlite"),
+        "--backend",
+        choices=["sqlite", "libsql"],
+        default=_env("DOWSEDB_BACKEND", "sqlite"),
         help="Database backend (env: DOWSEDB_BACKEND; default: %(default)s)",
     )
     parser.add_argument(
-        "--sync-url", default=_env("DOWSEDB_SYNC_URL"),
+        "--sync-url",
+        default=_env("DOWSEDB_SYNC_URL"),
         help="Remote Turso/libSQL URL for embedded replica sync; requires --backend libsql "
-             "(env: DOWSEDB_SYNC_URL)",
+        "(env: DOWSEDB_SYNC_URL)",
     )
     parser.add_argument(
-        "--auth-token", default=_env("DOWSEDB_AUTH_TOKEN"),
+        "--auth-token",
+        default=_env("DOWSEDB_AUTH_TOKEN"),
         help="Auth token for --sync-url; requires --backend libsql (env: DOWSEDB_AUTH_TOKEN)",
     )
     parser.add_argument(
-        "--wal", action=argparse.BooleanOptionalAction, default=_env_bool("DOWSEDB_WAL", False),
+        "--wal",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("DOWSEDB_WAL", False),
         help="Enable SQLite WAL journal mode + synchronous=NORMAL (env: DOWSEDB_WAL)",
     )
     parser.add_argument(
-        "--warm-writer", action=argparse.BooleanOptionalAction, default=_env_bool("DOWSEDB_WARM_WRITER", False),
+        "--warm-writer",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("DOWSEDB_WARM_WRITER", False),
         help="Keep a reusable Tantivy writer open across commits (env: DOWSEDB_WARM_WRITER)",
     )
     lexical_threads_env = _env("DOWSEDB_LEXICAL_THREADS")
@@ -264,115 +289,163 @@ def _add_db_arg(parser: argparse.ArgumentParser) -> None:
         help="Override Tantivy indexing thread count (env: DOWSEDB_LEXICAL_THREADS)",
     )
     parser.add_argument(
-        "--language", default=_env("DOWSEDB_LANGUAGE"),
+        "--language",
+        default=_env("DOWSEDB_LANGUAGE"),
         help="Lexical analyzer language: 'multilingual' (default) or a Snowball stemmer name/ISO code "
-             "(env: DOWSEDB_LANGUAGE)",
+        "(env: DOWSEDB_LANGUAGE)",
     )
     parser.add_argument(
-        "--languages", default=_env("DOWSEDB_LANGUAGES"),
+        "--languages",
+        default=_env("DOWSEDB_LANGUAGES"),
         help="Comma-separated per-document stemming languages (e.g. 'en,de,fr,pt' or 'all') "
-             "(env: DOWSEDB_LANGUAGES)",
+        "(env: DOWSEDB_LANGUAGES)",
     )
 
 
 def _add_model_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--model", default=_env("DOWSEDB_MODEL"),
+        "--model",
+        default=_env("DOWSEDB_MODEL"),
         help="sentence-transformers model name for on-the-fly embedding "
-             "(env: DOWSEDB_MODEL). Omit to rely on precomputed embedding fields, "
-             "or for lexical-only search.",
+        "(env: DOWSEDB_MODEL). Omit to rely on precomputed embedding fields, "
+        "or for lexical-only search.",
     )
 
 
 def _add_field_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--id-field", default=_env("DOWSEDB_ID_FIELD", "id"),
+        "--id-field",
+        default=_env("DOWSEDB_ID_FIELD", "id"),
         help="Id field used for both documents and queries, unless overridden by "
-             "--doc-id-field/--query-id-field (env: DOWSEDB_ID_FIELD)",
+        "--doc-id-field/--query-id-field (env: DOWSEDB_ID_FIELD)",
     )
     parser.add_argument(
-        "--doc-id-field", default=_env("DOWSEDB_DOC_ID_FIELD"),
+        "--doc-id-field",
+        default=_env("DOWSEDB_DOC_ID_FIELD"),
         help="Id field for documents only, e.g. 'docid'; overrides --id-field (env: DOWSEDB_DOC_ID_FIELD)",
     )
     parser.add_argument(
-        "--query-id-field", default=_env("DOWSEDB_QUERY_ID_FIELD"),
+        "--query-id-field",
+        default=_env("DOWSEDB_QUERY_ID_FIELD"),
         help="Id field for queries only, e.g. 'qid'; overrides --id-field (env: DOWSEDB_QUERY_ID_FIELD)",
     )
-    parser.add_argument("--text-field", default=_env("DOWSEDB_TEXT_FIELD", "text"), help="env: DOWSEDB_TEXT_FIELD")
     parser.add_argument(
-        "--lang-field", default=_env("DOWSEDB_LANG_FIELD", "lang"),
+        "--text-field", default=_env("DOWSEDB_TEXT_FIELD", "text"), help="env: DOWSEDB_TEXT_FIELD"
+    )
+    parser.add_argument(
+        "--lang-field",
+        default=_env("DOWSEDB_LANG_FIELD", "lang"),
         help="Document language field used with --languages (env: DOWSEDB_LANG_FIELD)",
     )
     parser.add_argument(
-        "--embedding-field", default=_env("DOWSEDB_EMBEDDING_FIELD", "emb"), help="env: DOWSEDB_EMBEDDING_FIELD"
+        "--embedding-field",
+        default=_env("DOWSEDB_EMBEDDING_FIELD", "emb"),
+        help="env: DOWSEDB_EMBEDDING_FIELD",
     )
     parser.add_argument(
-        "--store-int16", action=argparse.BooleanOptionalAction,
+        "--store-int16",
+        action=argparse.BooleanOptionalAction,
         default=_env_bool("DOWSEDB_STORE_INT16", True),
         help="Store int16 vectors (default enabled). Use --no-store-int16 to omit them "
-             "(env: DOWSEDB_STORE_INT16).",
+        "(env: DOWSEDB_STORE_INT16).",
     )
     parser.add_argument(
-        "--store-full", action=argparse.BooleanOptionalAction,
+        "--store-full",
+        action=argparse.BooleanOptionalAction,
         default=_env_bool("DOWSEDB_STORE_FULL", False),
         help="Also store full float32 vectors (default disabled; env: DOWSEDB_STORE_FULL).",
     )
     parser.add_argument(
-        "--store-int8", action="store_true", default=_env_bool("DOWSEDB_STORE_INT8", False),
+        "--store-int8",
+        action="store_true",
+        default=_env_bool("DOWSEDB_STORE_INT8", False),
         help="Also store int8-quantized embeddings (env: DOWSEDB_STORE_INT8).",
     )
     parser.add_argument(
-        "--store-int4", action="store_true", default=_env_bool("DOWSEDB_STORE_INT4", False),
+        "--store-int4",
+        action="store_true",
+        default=_env_bool("DOWSEDB_STORE_INT4", False),
         help="Also store int4-quantized embeddings (env: DOWSEDB_STORE_INT4).",
     )
 
 
 def _add_scores_only(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--scores-only", action=argparse.BooleanOptionalAction,
-                        default=_env_bool("DOWSEDB_SCORES_ONLY", True),
-                        help="Skip loading document payloads for TREC export (default enabled, env: DOWSEDB_SCORES_ONLY)")
+    parser.add_argument(
+        "--scores-only",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("DOWSEDB_SCORES_ONLY", True),
+        help="Skip loading document payloads for TREC export (default enabled, env: DOWSEDB_SCORES_ONLY)",
+    )
 
 
 def _add_search_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--rerank-depth", type=int, default=int(_env("DOWSEDB_RERANK_DEPTH", "200")),
-                        help="First-stage candidates available for reranking (env: DOWSEDB_RERANK_DEPTH)")
-    parser.add_argument("--candidate-limit", type=int, default=int(_env("DOWSEDB_CANDIDATE_LIMIT", "50")),
-                        help="Results per branch for hybrid fusion (env: DOWSEDB_CANDIDATE_LIMIT)")
-    parser.add_argument("--rrf-k", type=int, default=int(_env("DOWSEDB_RRF_K", "60")),
-                        help="Reciprocal-rank fusion smoothing constant (env: DOWSEDB_RRF_K)")
     parser.add_argument(
-        "--mode", choices=["lexical", "semantic", "hybrid"], default=_env("DOWSEDB_MODE", "lexical"),
+        "--rerank-depth",
+        type=int,
+        default=int(_env("DOWSEDB_RERANK_DEPTH", "200")),
+        help="First-stage candidates available for reranking (env: DOWSEDB_RERANK_DEPTH)",
+    )
+    parser.add_argument(
+        "--candidate-limit",
+        type=int,
+        default=int(_env("DOWSEDB_CANDIDATE_LIMIT", "50")),
+        help="Results per branch for hybrid fusion (env: DOWSEDB_CANDIDATE_LIMIT)",
+    )
+    parser.add_argument(
+        "--rrf-k",
+        type=int,
+        default=int(_env("DOWSEDB_RRF_K", "60")),
+        help="Reciprocal-rank fusion smoothing constant (env: DOWSEDB_RRF_K)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["lexical", "semantic", "hybrid"],
+        default=_env("DOWSEDB_MODE", "lexical"),
         help="env: DOWSEDB_MODE (default: %(default)s)",
     )
     parser.add_argument(
-        "--precision", choices=["binary", "int4", "int8", "int16", "float"], default=_env("DOWSEDB_PRECISION", "binary"),
+        "--precision",
+        choices=["binary", "int4", "int8", "int16", "float"],
+        default=_env("DOWSEDB_PRECISION", "binary"),
         help="Vector precision for mode=semantic/hybrid's semantic side "
-             "(env: DOWSEDB_PRECISION, default: %(default)s)",
+        "(env: DOWSEDB_PRECISION, default: %(default)s)",
     )
     parser.add_argument(
-        "--rerank", type=_rerank_type, default=_rerank_type(_env("DOWSEDB_RERANK", "none")),
+        "--rerank",
+        type=_rerank_type,
+        default=_rerank_type(_env("DOWSEDB_RERANK", "none")),
         help="none, binary, int4, int8, int16, or float (env: DOWSEDB_RERANK, default: none)",
     )
     parser.add_argument(
-        "--top-k", type=int, default=int(_env("DOWSEDB_TOP_K", "10")), help="env: DOWSEDB_TOP_K (default: %(default)s)"
+        "--top-k",
+        type=int,
+        default=int(_env("DOWSEDB_TOP_K", "10")),
+        help="env: DOWSEDB_TOP_K (default: %(default)s)",
     )
     nprobe_env = _env("DOWSEDB_NPROBE")
     parser.add_argument(
-        "--nprobe", type=int, default=int(nprobe_env) if nprobe_env is not None else None,
+        "--nprobe",
+        type=int,
+        default=int(nprobe_env) if nprobe_env is not None else None,
         help="Optional approximate int16/float IVF search probes on large indexes; omit for exact search (env: DOWSEDB_NPROBE)",
     )
     parser.add_argument(
-        "--fuzzy", type=_fuzzy_type, default=_fuzzy_type(_env("DOWSEDB_FUZZY", "0")),
+        "--fuzzy",
+        type=_fuzzy_type,
+        default=_fuzzy_type(_env("DOWSEDB_FUZZY", "0")),
         help="Fuzzy edit distance for lexical/hybrid search: false/0 (default), true/1, or 2 (env: DOWSEDB_FUZZY)",
     )
     parser.add_argument(
-        "--prefix", action=argparse.BooleanOptionalAction, default=_env_bool("DOWSEDB_PREFIX", False),
+        "--prefix",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("DOWSEDB_PREFIX", False),
         help="Enable prefix matching for lexical/hybrid search (env: DOWSEDB_PREFIX)",
     )
     parser.add_argument(
-        "--query-language", default=_env("DOWSEDB_QUERY_LANGUAGE"),
+        "--query-language",
+        default=_env("DOWSEDB_QUERY_LANGUAGE"),
         help="Optional query language hint when per-document --languages stemming is enabled "
-             "(env: DOWSEDB_QUERY_LANGUAGE)",
+        "(env: DOWSEDB_QUERY_LANGUAGE)",
     )
 
 
@@ -386,11 +459,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_db_arg(p_index)
     _add_model_arg(p_index)
     _add_field_args(p_index)
-    p_index.add_argument("--documents", default=_env("DOWSEDB_DOCUMENTS"), help="JSONL path (env: DOWSEDB_DOCUMENTS)")
-    p_index.add_argument("--queries", default=_env("DOWSEDB_QUERIES"), help="JSONL path (env: DOWSEDB_QUERIES)")
+    p_index.add_argument(
+        "--documents", default=_env("DOWSEDB_DOCUMENTS"), help="JSONL path (env: DOWSEDB_DOCUMENTS)"
+    )
+    p_index.add_argument(
+        "--queries", default=_env("DOWSEDB_QUERIES"), help="JSONL path (env: DOWSEDB_QUERIES)"
+    )
     p_index.set_defaults(func=cmd_index)
 
-    p_optimize = sub.add_parser("optimize", help="Compact full-text segments and memmapped vector sidecars")
+    p_optimize = sub.add_parser(
+        "optimize", help="Compact full-text segments and memmapped vector sidecars"
+    )
     _add_db_arg(p_optimize)
     p_optimize.set_defaults(func=cmd_optimize)
 
@@ -406,14 +485,16 @@ def build_parser() -> argparse.ArgumentParser:
     _add_model_arg(p_batch)
     _add_scores_only(p_batch)
     _add_search_args(p_batch)
-    p_batch.add_argument("--output", default=_env("DOWSEDB_OUTPUT", "run.trec"), help="env: DOWSEDB_OUTPUT")
+    p_batch.add_argument(
+        "--output", default=_env("DOWSEDB_OUTPUT", "run.trec"), help="env: DOWSEDB_OUTPUT"
+    )
     p_batch.add_argument("--tag", default=_env("DOWSEDB_TAG", "dowsedb"), help="env: DOWSEDB_TAG")
     p_batch.set_defaults(func=cmd_batch_search)
 
     p_auto = sub.add_parser(
         "auto",
         help="Environment-driven pipeline: index what's present, then batch-search or "
-             "ad-hoc search (Docker image default)",
+        "ad-hoc search (Docker image default)",
     )
     _add_db_arg(p_auto)
     _add_model_arg(p_auto)
@@ -421,18 +502,28 @@ def build_parser() -> argparse.ArgumentParser:
     _add_scores_only(p_auto)
     _add_search_args(p_auto)
     p_auto.add_argument(
-        "--documents", default=_env("DOWSEDB_DOCUMENTS", "documents.jsonl"), help="env: DOWSEDB_DOCUMENTS"
+        "--documents",
+        default=_env("DOWSEDB_DOCUMENTS", "documents.jsonl"),
+        help="env: DOWSEDB_DOCUMENTS",
     )
-    p_auto.add_argument("--queries", default=_env("DOWSEDB_QUERIES", "queries.jsonl"), help="env: DOWSEDB_QUERIES")
-    p_auto.add_argument("--query", default=_env("DOWSEDB_QUERY"), help="One-off ad-hoc query text (env: DOWSEDB_QUERY)")
-    p_auto.add_argument("--output", default=_env("DOWSEDB_OUTPUT", "run.trec"), help="env: DOWSEDB_OUTPUT")
+    p_auto.add_argument(
+        "--queries", default=_env("DOWSEDB_QUERIES", "queries.jsonl"), help="env: DOWSEDB_QUERIES"
+    )
+    p_auto.add_argument(
+        "--query",
+        default=_env("DOWSEDB_QUERY"),
+        help="One-off ad-hoc query text (env: DOWSEDB_QUERY)",
+    )
+    p_auto.add_argument(
+        "--output", default=_env("DOWSEDB_OUTPUT", "run.trec"), help="env: DOWSEDB_OUTPUT"
+    )
     p_auto.add_argument("--tag", default=_env("DOWSEDB_TAG", "dowsedb"), help="env: DOWSEDB_TAG")
     p_auto.set_defaults(func=cmd_auto)
 
     return parser
 
 
-def main(argv: "list[str] | None" = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)

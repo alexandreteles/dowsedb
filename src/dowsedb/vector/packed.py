@@ -5,6 +5,7 @@ documents sits contiguously in memory and vectorizes cleanly across SIMD lanes.
 Inner block helpers are marked ``inline="always"`` so LLVM inlines them into
 cached outer callers without losing vectorization across Numba cache boundaries.
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -33,8 +34,14 @@ def score_packed_block(packed_blocks, block_index, scaled_query, lane_scores):
         weight_2 = scaled_query[dim + 2]
         weight_3 = scaled_query[dim + 3]
         for lane in range(PACKED_ROWS):
-            pair_01 = packed_blocks[block_index, dim, lane] * weight_0 + packed_blocks[block_index, dim + 1, lane] * weight_1
-            pair_23 = packed_blocks[block_index, dim + 2, lane] * weight_2 + packed_blocks[block_index, dim + 3, lane] * weight_3
+            pair_01 = (
+                packed_blocks[block_index, dim, lane] * weight_0
+                + packed_blocks[block_index, dim + 1, lane] * weight_1
+            )
+            pair_23 = (
+                packed_blocks[block_index, dim + 2, lane] * weight_2
+                + packed_blocks[block_index, dim + 3, lane] * weight_3
+            )
             lane_scores[lane] += pair_01 + pair_23
     for dim in range(unrolled_end, dimension_count):
         weight = scaled_query[dim]
@@ -103,7 +110,9 @@ def _hit_blocks_parallel(packed_blocks, block_keep_mask, scaled_query, score_cut
     return hit_mask
 
 
-def packed_hit_blocks(packed_blocks, block_keep_mask, scaled_query, score_cutoff, active_blocks: int):
+def packed_hit_blocks(
+    packed_blocks, block_keep_mask, scaled_query, score_cutoff, active_blocks: int
+):
     """Mark blocks whose maximum lane score meets *score_cutoff*."""
     if parallel_enabled(active_blocks, _PAR_PACKED_BLOCKS):
         return _hit_blocks_parallel(packed_blocks, block_keep_mask, scaled_query, score_cutoff)
@@ -130,7 +139,9 @@ def score_selected_blocks_serial(packed_blocks, block_lengths, selected_blocks, 
     for position in range(selected_count):
         block_index = selected_blocks[position]
         score_packed_block(packed_blocks, block_index, scaled_query, scores[position])
-        block_maxima[position] = _finalize_selected_block(scores[position], int(block_lengths[block_index]))
+        block_maxima[position] = _finalize_selected_block(
+            scores[position], int(block_lengths[block_index])
+        )
     return scores, block_maxima
 
 
@@ -142,19 +153,25 @@ def _score_selected_blocks_parallel(packed_blocks, block_lengths, selected_block
     for position in prange(selected_count):
         block_index = selected_blocks[position]
         score_packed_block(packed_blocks, block_index, scaled_query, scores[position])
-        block_maxima[position] = _finalize_selected_block(scores[position], int(block_lengths[block_index]))
+        block_maxima[position] = _finalize_selected_block(
+            scores[position], int(block_lengths[block_index])
+        )
     return scores, block_maxima
 
 
 def score_selected_blocks(packed_blocks, block_lengths, selected_blocks, scaled_query):
     """Score *selected_blocks* in parallel when large enough, otherwise serially."""
     if parallel_enabled(len(selected_blocks), _PAR_SELECTED_BLOCKS):
-        return _score_selected_blocks_parallel(packed_blocks, block_lengths, selected_blocks, scaled_query)
+        return _score_selected_blocks_parallel(
+            packed_blocks, block_lengths, selected_blocks, scaled_query
+        )
     return score_selected_blocks_serial(packed_blocks, block_lengths, selected_blocks, scaled_query)
 
 
 @njit(cache=True, fastmath={"contract"})
-def collect_hit_candidates(packed_blocks, block_positions, block_lengths, hit_mask, scaled_query, score_cutoff):
+def collect_hit_candidates(
+    packed_blocks, block_positions, block_lengths, hit_mask, scaled_query, score_cutoff
+):
     """Re-score only the marked hit blocks and return sorted candidate row positions."""
     lane_scores = np.empty(PACKED_ROWS, dtype=np.float32)
     candidates = np.empty(128, dtype=np.int32)
@@ -179,10 +196,20 @@ def collect_hit_candidates(packed_blocks, block_positions, block_lengths, hit_ma
 
 @njit(inline="always", fastmath={"contract"})
 def _score_query_quad(
-    packed_blocks, block_index, scaled_queries, base_query,
-    keep_0, keep_1, keep_2, keep_3,
-    scores_0, scores_1, scores_2, scores_3,
-    score_cutoffs, block_hit_mask,
+    packed_blocks,
+    block_index,
+    scaled_queries,
+    base_query,
+    keep_0,
+    keep_1,
+    keep_2,
+    keep_3,
+    scores_0,
+    scores_1,
+    scores_2,
+    scores_3,
+    score_cutoffs,
+    block_hit_mask,
 ):
     """Score four queries together against one L1-resident block, converting int8 codes once."""
     for lane in range(PACKED_ROWS):
@@ -213,7 +240,13 @@ def _score_query_quad(
 
 @njit(inline="always", fastmath={"contract"})
 def _score_single_batch_query(
-    packed_blocks, block_index, scaled_queries, query_index, lane_scores, score_cutoffs, block_hit_mask
+    packed_blocks,
+    block_index,
+    scaled_queries,
+    query_index,
+    lane_scores,
+    score_cutoffs,
+    block_hit_mask,
 ):
     score_packed_block(packed_blocks, block_index, scaled_queries[query_index], lane_scores)
     if max_lane_score(lane_scores) >= score_cutoffs[query_index]:
@@ -222,8 +255,16 @@ def _score_single_batch_query(
 
 @njit(inline="always", fastmath={"contract"})
 def _scan_block_for_batch(
-    packed_blocks, block_index, block_keep_mask, scaled_queries, score_cutoffs,
-    block_hit_mask, scores_0, scores_1, scores_2, scores_3,
+    packed_blocks,
+    block_index,
+    block_keep_mask,
+    scaled_queries,
+    score_cutoffs,
+    block_hit_mask,
+    scores_0,
+    scores_1,
+    scores_2,
+    scores_3,
 ):
     query_count = len(scaled_queries)
     quad_end = query_count // 4 * 4
@@ -237,22 +278,42 @@ def _scan_block_for_batch(
             continue
         if active_queries >= 2:
             _score_query_quad(
-                packed_blocks, block_index, scaled_queries, base_query,
-                keep_0, keep_1, keep_2, keep_3,
-                scores_0, scores_1, scores_2, scores_3,
-                score_cutoffs, block_hit_mask,
+                packed_blocks,
+                block_index,
+                scaled_queries,
+                base_query,
+                keep_0,
+                keep_1,
+                keep_2,
+                keep_3,
+                scores_0,
+                scores_1,
+                scores_2,
+                scores_3,
+                score_cutoffs,
+                block_hit_mask,
             )
         else:
             offset = 0 if keep_0 else (1 if keep_1 else (2 if keep_2 else 3))
             _score_single_batch_query(
-                packed_blocks, block_index, scaled_queries, base_query + offset,
-                scores_0, score_cutoffs, block_hit_mask,
+                packed_blocks,
+                block_index,
+                scaled_queries,
+                base_query + offset,
+                scores_0,
+                score_cutoffs,
+                block_hit_mask,
             )
     for query_index in range(quad_end, query_count):
         if block_keep_mask[block_index, query_index] != 0:
             _score_single_batch_query(
-                packed_blocks, block_index, scaled_queries, query_index,
-                scores_0, score_cutoffs, block_hit_mask,
+                packed_blocks,
+                block_index,
+                scaled_queries,
+                query_index,
+                scores_0,
+                score_cutoffs,
+                block_hit_mask,
             )
 
 
@@ -266,8 +327,16 @@ def _batch_hit_blocks_serial(packed_blocks, block_keep_mask, scaled_queries, sco
     scores_3 = np.empty(PACKED_ROWS, dtype=np.float32)
     for block_index in range(block_count):
         _scan_block_for_batch(
-            packed_blocks, block_index, block_keep_mask, scaled_queries, score_cutoffs,
-            block_hit_mask, scores_0, scores_1, scores_2, scores_3,
+            packed_blocks,
+            block_index,
+            block_keep_mask,
+            scaled_queries,
+            score_cutoffs,
+            block_hit_mask,
+            scores_0,
+            scores_1,
+            scores_2,
+            scores_3,
         )
     return block_hit_mask
 
@@ -282,8 +351,16 @@ def _batch_hit_blocks_parallel(packed_blocks, block_keep_mask, scaled_queries, s
         scores_2 = np.empty(PACKED_ROWS, dtype=np.float32)
         scores_3 = np.empty(PACKED_ROWS, dtype=np.float32)
         _scan_block_for_batch(
-            packed_blocks, block_index, block_keep_mask, scaled_queries, score_cutoffs,
-            block_hit_mask, scores_0, scores_1, scores_2, scores_3,
+            packed_blocks,
+            block_index,
+            block_keep_mask,
+            scaled_queries,
+            score_cutoffs,
+            block_hit_mask,
+            scores_0,
+            scores_1,
+            scores_2,
+            scores_3,
         )
     return block_hit_mask
 
@@ -291,5 +368,7 @@ def _batch_hit_blocks_parallel(packed_blocks, block_keep_mask, scaled_queries, s
 def packed_batch_hit_blocks(packed_blocks, block_keep_mask, scaled_queries, score_cutoffs):
     """Stream each packed block once across a tile of queries and mark hit blocks."""
     if parallel_enabled(len(packed_blocks), _PAR_BATCH_BLOCKS):
-        return _batch_hit_blocks_parallel(packed_blocks, block_keep_mask, scaled_queries, score_cutoffs)
+        return _batch_hit_blocks_parallel(
+            packed_blocks, block_keep_mask, scaled_queries, score_cutoffs
+        )
     return _batch_hit_blocks_serial(packed_blocks, block_keep_mask, scaled_queries, score_cutoffs)

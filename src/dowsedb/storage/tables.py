@@ -1,16 +1,19 @@
 """Read-only collection mapping views and source-row normalization."""
+
 from __future__ import annotations
 
 import json
-import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import Iterator
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from ..search.precision import NUMPY_DTYPE
 from .sqlite import iter_cursor, table_exists
+
+if TYPE_CHECKING:
+    import sqlite3
 
 
 class PayloadTable(Mapping):
@@ -63,7 +66,7 @@ class EmbeddingTable(Mapping):
     def _exists(self) -> bool:
         return table_exists(self._conn, self._vec_table)
 
-    def _get_blob(self, item_id: str) -> "bytes | None":
+    def _get_blob(self, item_id: str) -> bytes | None:
         if not self._exists():
             return None
         cursor = self._conn.execute(
@@ -103,7 +106,7 @@ class EmbeddingTable(Mapping):
         return f"<{self._vec_table}: {len(self)} items>"
 
 
-def rows_from(source: "str | Path | Iterable[dict]", decode) -> Iterator[dict]:
+def rows_from(source: str | Path | Iterable[dict], decode) -> Iterator[dict]:
     """Yield dict rows from *source*.
 
     *source* may be a path to a UTF-8 JSONL file, or any iterable of
@@ -120,7 +123,7 @@ def rows_from(source: "str | Path | Iterable[dict]", decode) -> Iterator[dict]:
         if len(set(columns)) != len(columns):
             raise ValueError("DataFrame input must have unique column names")
         for values in source.itertuples(index=False, name=None):
-            yield dict(zip(columns, values))
+            yield dict(zip(columns, values, strict=True))
         return
     if isinstance(source, Iterable):
         yield from source
@@ -137,7 +140,7 @@ def index_records(
     text_field: str,
     embedding_field: str,
     is_query: bool,
-    lang_field: "str | None" = None,
+    lang_field: str | None = None,
 ):
     """Extract normalized ``(item_id, (payload_json, text, vector, doc_lang))`` tuples from input rows."""
     for row in rows:

@@ -1,13 +1,17 @@
 """Lexical Tantivy/BM25 ranking, snippets, highlighting, RRF fusion, and result materialization."""
+
 from __future__ import annotations
 
 import re
-import sqlite3
 import unicodedata
+from typing import TYPE_CHECKING
 
 from ..models import SearchResult
 from ..storage import analyzers
 from ..storage.sqlite import chunks
+
+if TYPE_CHECKING:
+    import sqlite3
 
 # Allowlist, not a blocklist: keep only word characters so arbitrary user
 # text never triggers query parser syntax errors.
@@ -26,7 +30,7 @@ __all__ = [
 ]
 
 
-def normalize_fuzzy(fuzzy: "bool | int") -> int:
+def normalize_fuzzy(fuzzy: bool | int) -> int:
     """Validate *fuzzy* into a Tantivy Levenshtein edit distance in ``0..2``."""
     if isinstance(fuzzy, bool):
         return 1 if fuzzy else 0
@@ -35,7 +39,7 @@ def normalize_fuzzy(fuzzy: "bool | int") -> int:
     raise ValueError("fuzzy must be False, True, or an integer in 0..2")
 
 
-def terms(text: str) -> "list[str]":
+def terms(text: str) -> list[str]:
     """Extract normalized search tokens from *text* across multilingual scripts."""
     word_terms, spaceless_runs, indic_words = analyzers.split_query_segments(text)
     extracted = [term.replace("İ", "i").lower() for term in word_terms]
@@ -67,11 +71,11 @@ def _cjk_run_clause(run: str) -> str:
     return " OR ".join(clauses)
 
 
-def _build_fuzzy_fields(word_fields: "list[str]", fuzzy_distance: int, prefix: bool):
+def _build_fuzzy_fields(word_fields: list[str], fuzzy_distance: int, prefix: bool):
     if fuzzy_distance == 0 and not prefix:
         return None
     # Apply fuzzy/prefix only to word fields — never to single-char CJK tokens.
-    return {field: (prefix, fuzzy_distance, True) for field in word_fields}
+    return dict.fromkeys(word_fields, (prefix, fuzzy_distance, True))
 
 
 def _parse_query(
@@ -80,13 +84,13 @@ def _parse_query(
     query: str,
     *,
     raw: bool,
-    fuzzy: "bool | int" = False,
+    fuzzy: bool | int = False,
     prefix: bool = False,
-    language: "str | None" = None,
+    language: str | None = None,
 ):
     fuzzy_distance = normalize_fuzzy(fuzzy)
     if not isinstance(prefix, bool):
-        raise ValueError("prefix must be a bool")
+        raise ValueError("prefix must be a bool")  # noqa: TRY004 - preserve public ValueError API
 
     config = lexical_store.config
     word_fields = config.word_fields(language)
@@ -154,7 +158,7 @@ def _prepare_markup(
     query: str,
     limit: int,
     *,
-    language: "str | None" = None,
+    language: str | None = None,
     committed: bool = True,
 ):
     if limit <= 0:
@@ -180,12 +184,14 @@ def _display_source_bytes(text: str, folded: str) -> tuple[bytes, bytes]:
     folded_bytes = folded.encode("utf-8")
     # Preserve original accents (e.g. Greek tonos, Russian ё) only when NFC holds and
     # UTF-8 byte lengths match, which guarantees identical per-character byte offsets.
-    if len(display_bytes) == len(folded_bytes) and (text == folded or unicodedata.is_normalized("NFC", text)):
+    if len(display_bytes) == len(folded_bytes) and (
+        text == folded or unicodedata.is_normalized("NFC", text)
+    ):
         return display_bytes, folded_bytes
     return folded_bytes, folded_bytes
 
 
-def _merge_spans(spans: "list[tuple[int, int]]", max_len: int) -> "list[tuple[int, int]]":
+def _merge_spans(spans: list[tuple[int, int]], max_len: int) -> list[tuple[int, int]]:
     valid = sorted((s, e) for s, e in spans if 0 <= s < e <= max_len)
     if not valid:
         return []
@@ -199,7 +205,7 @@ def _merge_spans(spans: "list[tuple[int, int]]", max_len: int) -> "list[tuple[in
     return merged
 
 
-def _render_spans(raw_bytes: bytes, spans: "list[tuple[int, int]]", pre: str, post: str) -> str:
+def _render_spans(raw_bytes: bytes, spans: list[tuple[int, int]], pre: str, post: str) -> str:
     merged = _merge_spans(spans, len(raw_bytes))
     if not merged:
         return raw_bytes.decode("utf-8")
@@ -215,7 +221,9 @@ def _render_spans(raw_bytes: bytes, spans: "list[tuple[int, int]]", pre: str, po
     return "".join(parts)
 
 
-def _doc_markup_fields(config: analyzers.LexicalConfig, folded: str, doc_lang: "str | None") -> "list[str]":
+def _doc_markup_fields(
+    config: analyzers.LexicalConfig, folded: str, doc_lang: str | None
+) -> list[str]:
     fields = ["text"]
     if config.languages and doc_lang is not None:
         resolved = analyzers.resolve_doc_language(doc_lang)
@@ -226,7 +234,7 @@ def _doc_markup_fields(config: analyzers.LexicalConfig, folded: str, doc_lang: "
     return fields
 
 
-def _callable_match_spans(text: str, query_tokens: "set[str]", custom_fn) -> "list[tuple[int, int]]":
+def _callable_match_spans(text: str, query_tokens: set[str], custom_fn) -> list[tuple[int, int]]:
     pts = analyzers.pre_tokenize(text, custom_fn)
     return [
         (tok.char_offset_from, tok.char_offset_to)
@@ -235,7 +243,9 @@ def _callable_match_spans(text: str, query_tokens: "set[str]", custom_fn) -> "li
     ]
 
 
-def _slice_utf8_window(text: str, spans: "list[tuple[int, int]]", max_chars: int, pre: str, post: str, ellipsis: str) -> str:
+def _slice_utf8_window(
+    text: str, spans: list[tuple[int, int]], max_chars: int, pre: str, post: str, ellipsis: str
+) -> str:
     """Render a snippet window around the first matched byte span for custom pre-tokenized fields."""
     raw_bytes = text.encode("utf-8")
     merged = _merge_spans(spans, len(raw_bytes))
@@ -247,7 +257,9 @@ def _slice_utf8_window(text: str, spans: "list[tuple[int, int]]", max_chars: int
     match_char_end = len(raw_bytes[:first_end].decode("utf-8"))
     pad = max(0, (max_chars - (match_char_end - match_char_start)) // 2)
     win_char_start = max(0, match_char_start - pad)
-    win_char_end = min(len(text), win_char_start + max(max_chars, match_char_end - match_char_start))
+    win_char_end = min(
+        len(text), win_char_start + max(max_chars, match_char_end - match_char_start)
+    )
     win_byte_start = len(text[:win_char_start].encode("utf-8"))
     win_byte_end = len(text[:win_char_end].encode("utf-8"))
     local_spans = [
@@ -271,19 +283,21 @@ def lexical_rank(
     limit: int,
     raw: bool = False,
     *,
-    fuzzy: "bool | int" = False,
+    fuzzy: bool | int = False,
     prefix: bool = False,
-    language: "str | None" = None,
+    language: str | None = None,
     committed: bool = True,
 ):
     # Validate options even when limit <= 0 so invalid values fail consistently.
     normalize_fuzzy(fuzzy)
     if not isinstance(prefix, bool):
-        raise ValueError("prefix must be a bool")
+        raise ValueError("prefix must be a bool")  # noqa: TRY004 - preserve public ValueError API
     if limit <= 0:
         return []
     index = lexical_store.ensure_synced(conn, decode_payload, committed=committed)
-    parsed = _parse_query(index, lexical_store, query, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language)
+    parsed = _parse_query(
+        index, lexical_store, query, raw=raw, fuzzy=fuzzy, prefix=prefix, language=language
+    )
     if parsed is None:
         return []
     searcher = index.searcher()
@@ -307,15 +321,17 @@ def snippet(
     max_tokens: int = 30,
     limit: int = 20,
     *,
-    language: "str | None" = None,
+    language: str | None = None,
     committed: bool = True,
-) -> "list[SearchResult]":
+) -> list[SearchResult]:
     """Short fragments of matching documents with match markup, via Tantivy's ``SnippetGenerator``."""
     import tantivy
 
     from ..storage import sqlite as sqlite_store
 
-    prepared = _prepare_markup(conn, lexical_store, decode_payload, query, limit, language=language, committed=committed)
+    prepared = _prepare_markup(
+        conn, lexical_store, decode_payload, query, limit, language=language, committed=committed
+    )
     if prepared is None:
         return []
     searcher, parsed, schema, doc_ids = prepared
@@ -324,13 +340,19 @@ def snippet(
     max_chars = max(1, min(int(max_tokens), 64)) * 6
 
     if config.is_callable_custom:
-        q_tokens = {tok.text for tok in analyzers.pre_tokenize(query, lexical_store.custom_tokenizer).tokens if tok.text}
+        q_tokens = {
+            tok.text
+            for tok in analyzers.pre_tokenize(query, lexical_store.custom_tokenizer).tokens
+            if tok.text
+        }
         return [
             SearchResult(
                 id=doc_id,
                 snippet=_slice_utf8_window(
                     docs[doc_id][1],
-                    _callable_match_spans(docs[doc_id][1], q_tokens, lexical_store.custom_tokenizer),
+                    _callable_match_spans(
+                        docs[doc_id][1], q_tokens, lexical_store.custom_tokenizer
+                    ),
                     max_chars,
                     pre,
                     post,
@@ -390,15 +412,17 @@ def highlight(
     post: str = "</b>",
     limit: int = 20,
     *,
-    language: "str | None" = None,
+    language: str | None = None,
     committed: bool = True,
-) -> "list[SearchResult]":
+) -> list[SearchResult]:
     """Full document text with match markup."""
     import tantivy
 
     from ..storage import sqlite as sqlite_store
 
-    prepared = _prepare_markup(conn, lexical_store, decode_payload, query, limit, language=language, committed=committed)
+    prepared = _prepare_markup(
+        conn, lexical_store, decode_payload, query, limit, language=language, committed=committed
+    )
     if prepared is None:
         return []
     searcher, parsed, schema, doc_ids = prepared
@@ -406,13 +430,19 @@ def highlight(
     config = lexical_store.config
 
     if config.is_callable_custom:
-        q_tokens = {tok.text for tok in analyzers.pre_tokenize(query, lexical_store.custom_tokenizer).tokens if tok.text}
+        q_tokens = {
+            tok.text
+            for tok in analyzers.pre_tokenize(query, lexical_store.custom_tokenizer).tokens
+            if tok.text
+        }
         return [
             SearchResult(
                 id=doc_id,
                 highlight=_render_spans(
                     docs[doc_id][1].encode("utf-8"),
-                    _callable_match_spans(docs[doc_id][1], q_tokens, lexical_store.custom_tokenizer),
+                    _callable_match_spans(
+                        docs[doc_id][1], q_tokens, lexical_store.custom_tokenizer
+                    ),
                     pre,
                     post,
                 ),
@@ -441,7 +471,11 @@ def highlight(
             base = snip.fragment_range().start
             all_spans.extend((base + span.start, base + span.end) for span in snip.highlighted())
         results.append(
-            SearchResult(id=doc_id, highlight=_render_spans(source_bytes, all_spans, pre, post), document=payload)
+            SearchResult(
+                id=doc_id,
+                highlight=_render_spans(source_bytes, all_spans, pre, post),
+                document=payload,
+            )
         )
     return results
 
@@ -483,7 +517,7 @@ def materialize_results(
     limit: int,
     *,
     include_documents: bool = True,
-) -> "list[SearchResult]":
+) -> list[SearchResult]:
     if limit < 0:
         raise ValueError("limit must be non-negative")
     hits = ranked[:limit]
@@ -494,7 +528,9 @@ def materialize_results(
     for group in chunks(doc_ids):
         placeholders = ",".join("?" for _ in group)
         payloads.update(
-            conn.execute(f"SELECT id, payload FROM documents WHERE id IN ({placeholders})", group).fetchall()
+            conn.execute(
+                f"SELECT id, payload FROM documents WHERE id IN ({placeholders})", group
+            ).fetchall()
         )
     return [
         SearchResult(id=doc_id, document=decode_payload(payloads[doc_id]), **extra)

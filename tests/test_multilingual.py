@@ -14,13 +14,19 @@ def test_multilingual_default_diacritics_ligatures_nfd_and_scripts(tmp_path):
     db_path = tmp_path / "refs.db"
     nfd_fr = unicodedata.normalize("NFD", "Études sur les réseaux — naïve résumé")
     docs = [
-        {"id": "de", "text": "Schrödinger über Quantenmechanik in Österreich (Müller, Straße 1935)"},
+        {
+            "id": "de",
+            "text": "Schrödinger über Quantenmechanik in Österreich (Müller, Straße 1935)",
+        },
         {"id": "fr", "text": nfd_fr},
         {"id": "pt", "text": "Análise de computação em São Paulo por José Conceição"},
         {"id": "pl", "text": "Łódź i Kraków — Østergaard, Ångström, Erdős, Dvořák"},
         {"id": "tr", "text": "İstanbul ve Türkiye: büyük çalışmalar"},
         {"id": "vi", "text": "Xử lý ngôn ngữ tự nhiên (tiếng Việt)"},
-        {"id": "pdf", "text": "PDF ligatures: ﬁlter ﬂow diﬀerent ＡＩ ２０２４ DOI 10.1038/s41586-021-03819-2"},
+        {
+            "id": "pdf",
+            "text": "PDF ligatures: ﬁlter ﬂow diﬀerent ＡＩ ２０２４ DOI 10.1038/s41586-021-03819-2",
+        },
         {"id": "el", "text": "Μελέτη νευρωνικών δικτύων στην Αθήνα"},
         {"id": "ru", "text": "Исследование ёжиков в Москве"},
         {"id": "ar", "text": "دراسة الشَّبَكات العصبية في إسلام"},
@@ -127,11 +133,11 @@ def test_per_document_languages_single_language_persistence_and_readonly(tmp_pat
         idx.index_documents([{"id": "d1", "text": "Forschungen", "lang": "de"}])
         assert [r.id for r in idx.search("Forschung")] == ["d1"]
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Unsupported language"):
         Index.open(tmp_path / "bad.db", language="klingon")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="not both"):
         Index.open(tmp_path / "bad2.db", language="en", languages=("de",))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="languages must not be empty"):
         Index.open(tmp_path / "bad3.db", languages=())
 
 
@@ -161,10 +167,12 @@ def test_custom_text_analyzer_and_python_callable_tokenizer(tmp_path):
 
     db_py = tmp_path / "pytok.db"
     with Index.open(db_py, tokenizer=simple_segmenter) as idx:
-        idx.index_documents([
-            {"id": "p1", "text": "CRISPR-Cas9 genome editing paper"},
-            {"id": "p2", "text": "Quantum optics review"},
-        ])
+        idx.index_documents(
+            [
+                {"id": "p1", "text": "CRISPR-Cas9 genome editing paper"},
+                {"id": "p2", "text": "Quantum optics review"},
+            ]
+        )
         assert [r.id for r in idx.search("cas9")] == ["p1"]
         assert [r.id for r in idx.search("genom", prefix=True)] == ["p1"]
         assert [r.id for r in idx.search("editng", fuzzy=True)] == ["p1"]
@@ -186,7 +194,7 @@ def test_custom_text_analyzer_and_python_callable_tokenizer(tmp_path):
     # Tuple (token, byte_start, byte_end) return form works with exact byte-offset highlights.
     def tuple_tokenizer(text: str):
         raw = text.encode("utf-8")
-        needle = "café".encode("utf-8")
+        needle = "café".encode()
         pos = raw.find(needle)
         return [("cafe", pos, pos + len(needle))] if pos != -1 else [(text.lower(), 0, len(raw))]
 
@@ -198,8 +206,16 @@ def test_custom_text_analyzer_and_python_callable_tokenizer(tmp_path):
 def test_fuzzy_and_prefix_across_search_batch_hybrid_readonly_and_cli(tmp_path, capsys):
     db_path = tmp_path / "fuzzy.db"
     docs = [
-        {"id": "de", "text": "Schrödinger über Quantenmechanik von Müller", "emb": [1.0, 0.0, 0.0, 0.0]},
-        {"id": "en", "text": "Neural networks for quantum computing arXiv:2303.08774v2", "emb": [0.0, 1.0, 0.0, 0.0]},
+        {
+            "id": "de",
+            "text": "Schrödinger über Quantenmechanik von Müller",
+            "emb": [1.0, 0.0, 0.0, 0.0],
+        },
+        {
+            "id": "en",
+            "text": "Neural networks for quantum computing arXiv:2303.08774v2",
+            "emb": [0.0, 1.0, 0.0, 0.0],
+        },
         {"id": "zh", "text": "黑猫警长的故事", "emb": [0.0, 0.0, 1.0, 0.0]},
     ]
     queries = [
@@ -220,7 +236,9 @@ def test_fuzzy_and_prefix_across_search_batch_hybrid_readonly_and_cli(tmp_path, 
         assert [r.id for r in idx.search("netwrok", fuzzy=1, prefix=True)] == ["en"]
 
         # Hybrid search uses fuzzy/prefix on its lexical branch.
-        hyb = idx.search("Schroedinger", mode="hybrid", query_embedding=[1.0, 0.0, 0.0, 0.0], fuzzy=True)
+        hyb = idx.search(
+            "Schroedinger", mode="hybrid", query_embedding=[1.0, 0.0, 0.0, 0.0], fuzzy=True
+        )
         assert hyb[0].id == "de"
         assert hyb[0].lexical_rank == 1
 
@@ -249,25 +267,60 @@ def test_fuzzy_and_prefix_across_search_batch_hybrid_readonly_and_cli(tmp_path, 
     # CLI wiring: --languages, --lang-field, --fuzzy, --prefix, --cache-dir
     jsonl_path = tmp_path / "cli_docs.jsonl"
     jsonl_path.write_text(
-        "\n".join(json.dumps(row, ensure_ascii=False) for row in [
-            {"id": "c1", "text": "Forschungen über Quantenmechanik", "language": "de"},
-            {"id": "c2", "text": "Neural networks", "language": "en"},
-        ]) + "\n",
+        "\n".join(
+            json.dumps(row, ensure_ascii=False)
+            for row in [
+                {"id": "c1", "text": "Forschungen über Quantenmechanik", "language": "de"},
+                {"id": "c2", "text": "Neural networks", "language": "en"},
+            ]
+        )
+        + "\n",
         encoding="utf-8",
     )
     cli_db = tmp_path / "cli.db"
     cli_cache = tmp_path / "cli_cache"
-    assert cli_main([
-        "index", "--db", str(cli_db), "--cache-dir", str(cli_cache), "--languages", "en,de",
-        "--lang-field", "language", "--documents", str(jsonl_path),
-    ]) == 0
+    assert (
+        cli_main(
+            [
+                "index",
+                "--db",
+                str(cli_db),
+                "--cache-dir",
+                str(cli_cache),
+                "--languages",
+                "en,de",
+                "--lang-field",
+                "language",
+                "--documents",
+                str(jsonl_path),
+            ]
+        )
+        == 0
+    )
     assert (cli_cache / "tantivy").is_dir()
     assert not (tmp_path / "cli.db.dowse").exists()
     capsys.readouterr()
-    assert cli_main(["search", "--db", str(cli_db), "--cache-dir", str(cli_cache), "Forschung"]) == 0
+    assert (
+        cli_main(["search", "--db", str(cli_db), "--cache-dir", str(cli_cache), "Forschung"]) == 0
+    )
     out = json.loads(capsys.readouterr().out)
     assert [row["id"] for row in out] == ["c1"]
-    assert cli_main(["search", "--db", str(cli_db), "--cache-dir", str(cli_cache), "--fuzzy", "1", "--prefix", "netwrok"]) == 0
+    assert (
+        cli_main(
+            [
+                "search",
+                "--db",
+                str(cli_db),
+                "--cache-dir",
+                str(cli_cache),
+                "--fuzzy",
+                "1",
+                "--prefix",
+                "netwrok",
+            ]
+        )
+        == 0
+    )
     out2 = json.loads(capsys.readouterr().out)
     assert [row["id"] for row in out2] == ["c2"]
 
@@ -275,7 +328,9 @@ def test_fuzzy_and_prefix_across_search_batch_hybrid_readonly_and_cli(tmp_path, 
 def test_legacy_db_without_lang_field_or_lexical_config_upgrades_cleanly(tmp_path):
     db_path = tmp_path / "legacy.db"
     conn = sqlite3.connect(db_path)
-    conn.execute("CREATE TABLE documents (rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, text_field TEXT NOT NULL DEFAULT 'text')")
+    conn.execute(
+        "CREATE TABLE documents (rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, text_field TEXT NOT NULL DEFAULT 'text')"
+    )
     conn.execute("CREATE TABLE dowse_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     conn.execute("INSERT INTO dowse_meta VALUES ('lexical_version', '1')")
     conn.execute(

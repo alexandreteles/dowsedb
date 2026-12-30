@@ -1,4 +1,5 @@
 """Vector precision constants, option validation, and score conversions."""
+
 from __future__ import annotations
 
 from math import isfinite
@@ -25,7 +26,7 @@ NUMPY_DTYPE = {
     "int16": np.int16,
     "float": np.float32,
 }
-POPCOUNT_U8 = np.array([bin(byte).count("1") for byte in range(256)], dtype=np.uint8)
+POPCOUNT_U8 = np.array([byte.bit_count() for byte in range(256)], dtype=np.uint8)
 
 
 def normalize_precision(value: str) -> str:
@@ -37,7 +38,7 @@ def normalize_precision(value: str) -> str:
     return value
 
 
-def normalize_rerank(rerank: "bool | str | None") -> "str | None":
+def normalize_rerank(rerank: bool | str | None) -> str | None:
     """Normalize the public ``rerank=`` argument to ``None`` or a canonical precision.
 
     ``True`` selects ``"int16"``.
@@ -49,7 +50,7 @@ def normalize_rerank(rerank: "bool | str | None") -> "str | None":
     return normalize_precision(rerank)
 
 
-def validate_nprobe(nprobe: "int | None") -> "int | None":
+def validate_nprobe(nprobe: int | None) -> int | None:
     if nprobe is None:
         return None
     if isinstance(nprobe, bool) or not isinstance(nprobe, int) or nprobe < 1:
@@ -57,7 +58,7 @@ def validate_nprobe(nprobe: "int | None") -> "int | None":
     return nprobe
 
 
-def supplied_query_vectors(value, mode: str, rerank: "str | None") -> "dict[str, bytes] | None":
+def supplied_query_vectors(value, mode: str, rerank: str | None) -> dict[str, bytes] | None:
     if value is None:
         return None
     if mode == "lexical" and not rerank:

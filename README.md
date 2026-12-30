@@ -38,7 +38,7 @@ idx.index_documents(
     text_field="text",
     embedding_field="embedding",
     store_int8_embeddings=True,  # opt in to int8 storage alongside binary/int16
-    )
+)
 
 idx.index_queries(
     source="./path/to/queries.jsonl",
@@ -46,13 +46,15 @@ idx.index_queries(
     text_field="text",
     embedding_field="embedding",
     store_int8_embeddings=True,
-    )
+)
 
 idx.batch_search(mode="lexical").write_trec("./path/to/lexical/run")
 idx.batch_search(mode="semantic", precision="binary").write_trec("./path/to/binary/run")
 idx.batch_search(mode="semantic", precision="int8").write_trec("./path/to/int8/run")
 idx.batch_search(mode="semantic", precision="int16").write_trec("./path/to/int16/run")
-idx.batch_search(mode="semantic", precision="binary", rerank=True).write_trec("./path/to/binary-rerank-int16/run")
+idx.batch_search(mode="semantic", precision="binary", rerank=True).write_trec(
+    "./path/to/binary-rerank-int16/run"
+)
 idx.batch_search(mode="hybrid").write_trec("./path/to/hybrid/run")
 ```
 
@@ -85,14 +87,14 @@ For high-throughput live writes:
 - `rerank` — `False` (default), `True` (shorthand for `"int16"`), or an explicit precision (`"binary"`, `"int4"`, `"int8"`, `"int16"`, or `"float"`).
 
 ```python
-idx.search("some query", mode="lexical")                                         # BM25
-idx.search("some query", mode="lexical", rerank=True)                            # BM25 >> Int16/Cosine
-idx.search("some query", mode="semantic", precision="binary")                    # Binary/Hamming
-idx.search("some query", mode="semantic", precision="int4")                      # Int4/Cosine (opt-in)
-idx.search("some query", mode="semantic", precision="int8")                      # Int8/Cosine (opt-in)
-idx.search("some query", mode="semantic", precision="int16")                     # Int16/Cosine
-idx.search("some query", mode="semantic", precision="binary", rerank=True)       # Binary >> Int16/Cosine
-idx.search("some query", mode="hybrid", rerank=True)                             # Hybrid/RRF
+idx.search("some query", mode="lexical")  # BM25
+idx.search("some query", mode="lexical", rerank=True)  # BM25 >> Int16/Cosine
+idx.search("some query", mode="semantic", precision="binary")  # Binary/Hamming
+idx.search("some query", mode="semantic", precision="int4")  # Int4/Cosine (opt-in)
+idx.search("some query", mode="semantic", precision="int8")  # Int8/Cosine (opt-in)
+idx.search("some query", mode="semantic", precision="int16")  # Int16/Cosine
+idx.search("some query", mode="semantic", precision="binary", rerank=True)  # Binary >> Int16/Cosine
+idx.search("some query", mode="hybrid", rerank=True)  # Hybrid/RRF
 ```
 
 If you already have a query vector, pass it to
@@ -121,9 +123,9 @@ and CJK/Southeast Asian/Indic script support.
 ```python
 with Index.open("papers.db", languages=("en", "de", "pt")) as index:
     index.index_documents(papers, lang_field="language")
-    index.search("Forschung")                        # matches "Forschungen" (de)
-    index.search("Schroedinger", fuzzy=True)         # typo-tolerant author search
-    index.search("quant", prefix=True)               # prefix / as-you-type search
+    index.search("Forschung")  # matches "Forschungen" (de)
+    index.search("Schroedinger", fuzzy=True)  # typo-tolerant author search
+    index.search("quant", prefix=True)  # prefix / as-you-type search
 ```
 
 ### Sidecar cache, optimization, and concurrent read-only handles

@@ -1,4 +1,5 @@
 """Packed signed int4 quantization (3-sigma clipped, 2 values/byte) and Numba scoring kernels."""
+
 from __future__ import annotations
 
 import numpy as np
@@ -129,7 +130,9 @@ def unpack_int4_vector(packed_bytes):
     for byte_index in range(byte_count):
         packed = packed_bytes[byte_index]
         values[byte_index * 2] = np.float64(np.int32(packed & _INT4_MASK) - _INT4_OFFSET)
-        values[byte_index * 2 + 1] = np.float64(np.int32((packed >> np.uint8(4)) & _INT4_MASK) - _INT4_OFFSET)
+        values[byte_index * 2 + 1] = np.float64(
+            np.int32((packed >> np.uint8(4)) & _INT4_MASK) - _INT4_OFFSET
+        )
     return values
 
 
@@ -141,7 +144,9 @@ def unpack_int4_rows_f32(packed_rows):
     for row_index in range(row_count):
         for byte_index in range(byte_count):
             packed = packed_rows[row_index, byte_index]
-            values[row_index, byte_index * 2] = np.float32(np.int32(packed & _INT4_MASK) - _INT4_OFFSET)
+            values[row_index, byte_index * 2] = np.float32(
+                np.int32(packed & _INT4_MASK) - _INT4_OFFSET
+            )
             values[row_index, byte_index * 2 + 1] = np.float32(
                 np.int32((packed >> np.uint8(4)) & _INT4_MASK) - _INT4_OFFSET
             )

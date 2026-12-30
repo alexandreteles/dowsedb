@@ -1,4 +1,5 @@
 """Exact cosine, scalar quantization, norm, and thread-safe heap kernels."""
+
 from __future__ import annotations
 
 import heapq
@@ -24,10 +25,10 @@ __all__ = [
     "packed_scores",
     "parallel_enabled",
     "push_top_float32",
-    "quantize_int16",
-    "quantize_int16_batch",
     "quantize_int8",
     "quantize_int8_batch",
+    "quantize_int16",
+    "quantize_int16_batch",
     "row_norms",
     "winners",
 ]
@@ -133,6 +134,7 @@ def hamming_batch(rows, queries, limit):
 # Array-backed binary heaps (safe inside Numba prange without Python lists)
 # ---------------------------------------------------------------------------
 
+
 @njit(cache=True)
 def _sift_min_float32(scores, positions, heap_size, root):
     while True:
@@ -177,10 +179,14 @@ def _sift_min_float64(scores, positions, heap_size, root):
             break
         worst = left
         right = left + 1
-        if right < heap_size:
-            if scores[right] < scores[left] or (scores[right] == scores[left] and positions[right] > positions[left]):
-                worst = right
-        if scores[worst] < scores[root] or (scores[worst] == scores[root] and positions[worst] > positions[root]):
+        if right < heap_size and (
+            scores[right] < scores[left]
+            or (scores[right] == scores[left] and positions[right] > positions[left])
+        ):
+            worst = right
+        if scores[worst] < scores[root] or (
+            scores[worst] == scores[root] and positions[worst] > positions[root]
+        ):
             scores[root], scores[worst] = scores[worst], scores[root]
             positions[root], positions[worst] = positions[worst], positions[root]
             root = worst
@@ -230,6 +236,7 @@ def exact_topk_into(rows, norms, query, query_norm, candidates, limit, out_posit
 # Quantization and norm helpers
 # ---------------------------------------------------------------------------
 
+
 @njit(inline="always")
 def _quantize_int16_row(rows, out, row_index):
     dimension_count = rows.shape[1]
@@ -246,7 +253,9 @@ def _quantize_int16_row(rows, out, row_index):
     scale = 32767.0 / max_abs
     for dim in range(dimension_count):
         rounded = np.rint(np.float64(rows[row_index, dim]) * scale)
-        out[row_index, dim] = np.int16(32767.0 if rounded > 32767.0 else (-32767.0 if rounded < -32767.0 else rounded))
+        out[row_index, dim] = np.int16(
+            32767.0 if rounded > 32767.0 else (-32767.0 if rounded < -32767.0 else rounded)
+        )
 
 
 @njit(cache=True)
@@ -288,7 +297,9 @@ def _quantize_int8_row(rows, out, row_index):
     scale = 127.0 / max_abs
     for dim in range(dimension_count):
         rounded = np.rint(np.float64(rows[row_index, dim]) * scale)
-        out[row_index, dim] = np.int8(127.0 if rounded > 127.0 else (-127.0 if rounded < -127.0 else rounded))
+        out[row_index, dim] = np.int8(
+            127.0 if rounded > 127.0 else (-127.0 if rounded < -127.0 else rounded)
+        )
 
 
 @njit(cache=True)
@@ -329,7 +340,9 @@ def quantize_int16(vector):
     scale = 32767.0 / max_abs
     for dim in range(len(vector)):
         rounded = np.rint(np.float64(vector[dim]) * scale)
-        quantized[dim] = np.int16(32767.0 if rounded > 32767.0 else (-32767.0 if rounded < -32767.0 else rounded))
+        quantized[dim] = np.int16(
+            32767.0 if rounded > 32767.0 else (-32767.0 if rounded < -32767.0 else rounded)
+        )
     return quantized
 
 
@@ -348,7 +361,9 @@ def quantize_int8(vector):
     scale = 127.0 / max_abs
     for dim in range(len(vector)):
         rounded = np.rint(np.float64(vector[dim]) * scale)
-        quantized[dim] = np.int8(127.0 if rounded > 127.0 else (-127.0 if rounded < -127.0 else rounded))
+        quantized[dim] = np.int8(
+            127.0 if rounded > 127.0 else (-127.0 if rounded < -127.0 else rounded)
+        )
     return quantized
 
 

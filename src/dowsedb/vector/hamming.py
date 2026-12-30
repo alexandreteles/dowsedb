@@ -1,4 +1,5 @@
 """Exact binary Hamming distance kernels over 64-bit padded bit-vectors."""
+
 from __future__ import annotations
 
 import numpy as np
@@ -13,7 +14,9 @@ _PAR_HAMMING_ROWS = 32_768
 def _popcount_u64(bits):
     """SWAR popcount of one 64-bit word."""
     bits = bits - ((bits >> np.uint64(1)) & np.uint64(0x5555555555555555))
-    bits = (bits & np.uint64(0x3333333333333333)) + ((bits >> np.uint64(2)) & np.uint64(0x3333333333333333))
+    bits = (bits & np.uint64(0x3333333333333333)) + (
+        (bits >> np.uint64(2)) & np.uint64(0x3333333333333333)
+    )
     bits = (bits + (bits >> np.uint64(4))) & np.uint64(0x0F0F0F0F0F0F0F0F)
     return (bits * np.uint64(0x0101010101010101)) >> np.uint64(56)
 
@@ -35,11 +38,11 @@ def _sift_max_hamming(distances, positions, heap_size, root):
             break
         worst = left
         right = left + 1
-        if right < heap_size:
-            if distances[right] > distances[left] or (
-                distances[right] == distances[left] and positions[right] > positions[left]
-            ):
-                worst = right
+        if right < heap_size and (
+            distances[right] > distances[left]
+            or (distances[right] == distances[left] and positions[right] > positions[left])
+        ):
+            worst = right
         if distances[worst] > distances[root] or (
             distances[worst] == distances[root] and positions[worst] > positions[root]
         ):
@@ -109,7 +112,9 @@ def _merge_hamming_chunks(chunk_positions, chunk_distances, chunk_lengths, limit
                 if filled == limit:
                     for heap_index in range(limit // 2 - 1, -1, -1):
                         _sift_max_hamming(out_distances, out_positions, limit, heap_index)
-            elif distance < out_distances[0] or (distance == out_distances[0] and position < out_positions[0]):
+            elif distance < out_distances[0] or (
+                distance == out_distances[0] and position < out_positions[0]
+            ):
                 out_distances[0] = distance
                 out_positions[0] = position
                 _sift_max_hamming(out_distances, out_positions, limit, 0)
@@ -133,7 +138,13 @@ def _hamming_topk_parallel(rows, query, limit):
         stop = min(row_count, start + chunk_size)
         if start < stop:
             chunk_lengths[chunk_index] = _hamming_range_topk(
-                rows, query, start, stop, retained, chunk_positions[chunk_index], chunk_distances[chunk_index]
+                rows,
+                query,
+                start,
+                stop,
+                retained,
+                chunk_positions[chunk_index],
+                chunk_distances[chunk_index],
             )
     return _merge_hamming_chunks(chunk_positions, chunk_distances, chunk_lengths, retained)
 
@@ -155,7 +166,13 @@ def _hamming_batch_parallel(rows, queries, limit):
     out_distances = np.empty((query_count, retained), dtype=np.int32)
     for query_index in prange(query_count):
         _hamming_range_topk(
-            rows, queries[query_index], 0, len(rows), retained, out_positions[query_index], out_distances[query_index]
+            rows,
+            queries[query_index],
+            0,
+            len(rows),
+            retained,
+            out_positions[query_index],
+            out_distances[query_index],
         )
     return out_positions, out_distances
 

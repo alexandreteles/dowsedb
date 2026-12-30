@@ -1,4 +1,5 @@
 """Stored/encoded query-vector resolution and streaming SQLite fallback scoring."""
+
 from __future__ import annotations
 
 import heapq
@@ -20,7 +21,7 @@ def _has_query_sources(stored: dict, needed: set[str]) -> bool:
     return "int16" in stored and "float" not in needed
 
 
-def resolve_query_ids(queries: "str | list[str] | None", stored_queries) -> "list[str]":
+def resolve_query_ids(queries: str | list[str] | None, stored_queries) -> list[str]:
     if queries is None:
         return list(stored_queries)
     if isinstance(queries, str):
@@ -28,7 +29,7 @@ def resolve_query_ids(queries: "str | list[str] | None", stored_queries) -> "lis
     return [str(query_id) for query_id in queries]
 
 
-def require_vector_dim(conn: sqlite3.Connection, precision: str) -> "int | None":
+def require_vector_dim(conn: sqlite3.Connection, precision: str) -> int | None:
     dim = vector_storage.vector_dimension(conn, f"vec_documents_{precision}")
     if dim is not None:
         return dim
@@ -70,11 +71,19 @@ def _stored_query_vectors_batch(conn: sqlite3.Connection, query_ids, precisions,
     for precision in precisions & available:
         _fetch_query_blobs(conn, unique_ids, precision, stored)
     if "int16" in available and "int16" not in precisions and "float" not in precisions:
-        need_int16 = [query_id for query_id, vecs in stored.items() if not _has_query_sources(vecs, precisions)]
+        need_int16 = [
+            query_id
+            for query_id, vecs in stored.items()
+            if not _has_query_sources(vecs, precisions)
+        ]
         if need_int16:
             _fetch_query_blobs(conn, need_int16, "int16", stored)
     if "float" in available and "float" not in precisions:
-        need_float = [query_id for query_id, vecs in stored.items() if not _has_query_sources(vecs, precisions)]
+        need_float = [
+            query_id
+            for query_id, vecs in stored.items()
+            if not _has_query_sources(vecs, precisions)
+        ]
         if need_float:
             _fetch_query_blobs(conn, need_float, "float", stored)
     return stored
@@ -89,14 +98,16 @@ def _encode_missing_vectors(model, queries, vectors, precisions):
         if text is None:
             raise ValueError(f"Query {query_id!r} has no compatible embedding or text to encode")
         if model is None:
-            raise RuntimeError("No compatible query embedding. Attach a model or index a query vector.")
+            raise RuntimeError(
+                "No compatible query embedding. Attach a model or index a query vector."
+            )
         missing[position] = text
     if not missing:
         return vectors
     encoded = model.encode_queries(list(missing.values()))
     if len(encoded) != len(missing):
         raise ValueError("Encoder returned a different number of vectors than input queries")
-    for position, vector in zip(missing, encoded):
+    for position, vector in zip(missing, encoded, strict=True):
         vectors[position]["float"] = np.asarray(vector, dtype=np.float32).tobytes()
     return vectors
 
@@ -104,9 +115,15 @@ def _encode_missing_vectors(model, queries, vectors, precisions):
 def resolve_query_vectors(conn: sqlite3.Connection, model, queries, precisions):
     """Use indexed vectors first; encode the remaining texts in one model call."""
     query_ids = [query_id for query_id, _ in queries if query_id is not None]
-    available = {precision for precision in PRECISIONS if table_exists(conn, f"vec_queries_{precision}")} if query_ids else set()
+    available = (
+        {precision for precision in PRECISIONS if table_exists(conn, f"vec_queries_{precision}")}
+        if query_ids
+        else set()
+    )
     stored_map = _stored_query_vectors_batch(conn, query_ids, precisions, available)
-    vectors = [dict(stored_map[query_id]) if query_id is not None else {} for query_id, _ in queries]
+    vectors = [
+        dict(stored_map[query_id]) if query_id is not None else {} for query_id, _ in queries
+    ]
     return _encode_missing_vectors(model, queries, vectors, precisions)
 
 
@@ -116,31 +133,47 @@ def _ids_needing_text(group, stored_map, precisions, need_text: bool):
     if not precisions:
         return []
     return [
-        query_id
-        for query_id in group
-        if not _has_query_sources(stored_map[query_id], precisions)
+        query_id for query_id in group if not _has_query_sources(stored_map[query_id], precisions)
     ]
 
 
 def _batch_vectors_for_group(model, batch, stored_map, precisions):
     if not precisions:
-        return repeat(None)
-    return _encode_missing_vectors(model, batch, [dict(stored_map[query_id]) for query_id, _ in batch], precisions)
+        return repeat(None, len(batch))
+    return _encode_missing_vectors(
+        model, batch, [dict(stored_map[query_id]) for query_id, _ in batch], precisions
+    )
 
 
-def iter_batch_query_inputs(conn: sqlite3.Connection, model, decode_payload, ids, precisions, *, need_text: bool = True):
-    available = {precision for precision in PRECISIONS if table_exists(conn, f"vec_queries_{precision}")} if precisions else set()
+def iter_batch_query_inputs(
+    conn: sqlite3.Connection, model, decode_payload, ids, precisions, *, need_text: bool = True
+):
+    available = (
+        {precision for precision in PRECISIONS if table_exists(conn, f"vec_queries_{precision}")}
+        if precisions
+        else set()
+    )
     for group in chunks(ids, 32):
-        stored_map = _stored_query_vectors_batch(conn, group, precisions, available) if precisions else None
+        stored_map = (
+            _stored_query_vectors_batch(conn, group, precisions, available) if precisions else None
+        )
         text_ids = _ids_needing_text(group, stored_map, precisions, need_text)
         texts = stored_query_texts(conn, text_ids, decode_payload) if text_ids else {}
         batch = [(query_id, texts.get(query_id)) for query_id in group]
         vectors = _batch_vectors_for_group(model, batch, stored_map, precisions)
-        for (query_id, text), query_vectors in zip(batch, vectors):
+        for (query_id, text), query_vectors in zip(batch, vectors, strict=True):
             yield query_id, text, query_vectors
 
 
-def stream_candidate_scores(conn: sqlite3.Connection, table: str, precision: str, blob: bytes, ids, limit: int, key: str = "d.id"):
+def stream_candidate_scores(
+    conn: sqlite3.Connection,
+    table: str,
+    precision: str,
+    blob: bytes,
+    ids,
+    limit: int,
+    key: str = "d.id",
+):
     """Streaming fallback scorer used inside uncommitted caller transactions."""
     query_vector = np.frombuffer(blob, NUMPY_DTYPE[precision])
     select = f"SELECT d.id, v.embedding FROM documents d CROSS JOIN {table} v ON v.rowid=d.rowid"
@@ -148,11 +181,13 @@ def stream_candidate_scores(conn: sqlite3.Connection, table: str, precision: str
     if ids is None:
         rows = _stream_cursor_scores(conn.execute(select), precision, query_vector, fetch_width)
     else:
+
         def selected():
             for group in chunks(ids):
                 placeholders = ",".join("?" for _ in group)
                 cursor = conn.execute(f"{select} WHERE {key} IN ({placeholders})", group)
                 yield from _stream_cursor_scores(cursor, precision, query_vector, fetch_width)
+
         rows = selected()
     valid_hits = ((doc_id, score) for doc_id, score in rows if valid_distance(precision, score))
     if precision == "binary":
@@ -176,7 +211,7 @@ def _stream_cursor_scores(cursor, precision: str, query_vector: np.ndarray, fetc
     if precision != "binary" and (query_norm == 0.0 or not isfinite(query_norm)):
         return
     while batch := cursor.fetchmany(fetch_width):
-        doc_ids, blobs = zip(*batch)
+        doc_ids, blobs = zip(*batch, strict=True)
         matrix = np.frombuffer(b"".join(blobs), NUMPY_DTYPE[precision]).reshape(len(batch), -1)
         if precision == "binary":
             scores = POPCOUNT_U8[matrix ^ query_vector].sum(axis=1)
@@ -184,4 +219,4 @@ def _stream_cursor_scores(cursor, precision: str, query_vector: np.ndarray, fetc
             scores = cosine_int4_similarities(matrix, int4_row_norms(matrix), query_f64, query_norm)
         else:
             scores = cosine_similarities(matrix, row_norms(matrix), query_f64, query_norm)
-        yield from zip(doc_ids, scores.tolist())
+        yield from zip(doc_ids, scores.tolist(), strict=True)

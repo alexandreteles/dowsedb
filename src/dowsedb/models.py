@@ -1,9 +1,10 @@
 """Public result containers and pluggable retrieval model adapters."""
+
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, ClassVar
 
 import numpy as np
 
@@ -56,7 +57,7 @@ class Run(dict):
     # for the TREC SCORE column). Hybrid fusion always ranks by rrf_score;
     # otherwise the most recently added stage score wins (preserving rerank
     # order in any direction, e.g. float -> binary as well as binary -> float).
-    _SCORE_NEGATE = {
+    _SCORE_NEGATE: ClassVar[dict[str, bool]] = {
         "cosine_similarity": False,
         "int8_similarity": False,
         "int4_similarity": False,
@@ -66,9 +67,9 @@ class Run(dict):
 
     def write_trec(
         self,
-        path: "str | Path",
+        path: str | Path,
         tag: str = "run",
-        top_k: "int | None" = None,
+        top_k: int | None = None,
     ) -> None:
         """Write this run to *path* in the standard 6-column TREC format:
         ``QID Q0 DOCID RANK SCORE TAG``."""
@@ -123,21 +124,26 @@ class SentenceEmbedding:
     def __init__(
         self,
         model_name: str = "mixedbread-ai/mxbai-embed-large-v1",
-        truncate_dim: "int | None" = 512,
+        truncate_dim: int | None = 512,
         query_prompt: str = "Represent this query for searching relevant documents: {query}",
         *,
-        device: "str | None" = None,
-        backend: "str | None" = None,
-        revision: "str | None" = None,
-        model_kwargs: "dict | None" = None,
-        batch_size: "int | None" = None,
-        max_seq_length: "int | None" = None,
+        device: str | None = None,
+        backend: str | None = None,
+        revision: str | None = None,
+        model_kwargs: dict | None = None,
+        batch_size: int | None = None,
+        max_seq_length: int | None = None,
     ):
         if batch_size is not None and batch_size < 1:
             raise ValueError("Encoder batch_size must be positive")
         if max_seq_length is not None and max_seq_length < 1:
             raise ValueError("max_seq_length must be positive")
-        options = dict(device=device, backend=backend, revision=revision, model_kwargs=model_kwargs)
+        options = {
+            "device": device,
+            "backend": backend,
+            "revision": revision,
+            "model_kwargs": model_kwargs,
+        }
         self._load_options = {key: value for key, value in options.items() if value is not None}
         self._encode_options = {} if batch_size is None else {"batch_size": batch_size}
         self._max_seq_length = max_seq_length
@@ -151,15 +157,17 @@ class SentenceEmbedding:
         if self._model is None:
             from sentence_transformers import SentenceTransformer
 
-            model = SentenceTransformer(self._model_name, truncate_dim=self._truncate_dim, **self._load_options)
+            model = SentenceTransformer(
+                self._model_name, truncate_dim=self._truncate_dim, **self._load_options
+            )
             if self._max_seq_length is not None:
                 model.max_seq_length = self._max_seq_length
             self._model = model
         return self._model
 
-    def encode_documents(self, texts: "list[str]") -> np.ndarray:
+    def encode_documents(self, texts: list[str]) -> np.ndarray:
         return np.asarray(self.model.encode(list(texts), **self._encode_options), dtype=np.float32)
 
-    def encode_queries(self, texts: "list[str]") -> np.ndarray:
+    def encode_queries(self, texts: list[str]) -> np.ndarray:
         prompted = [self._query_prompt.format(query=text) for text in texts]
         return np.asarray(self.model.encode(prompted, **self._encode_options), dtype=np.float32)

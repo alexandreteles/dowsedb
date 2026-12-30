@@ -1,14 +1,16 @@
 """Automatic CPU core detection and parallel dispatch gating for Numba kernels."""
+
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 from numba import get_num_threads, set_num_threads
 
 
-def _read_cgroup_v2_limit() -> "int | None":
+def _read_cgroup_v2_limit() -> int | None:
     try:
-        with open("/sys/fs/cgroup/cpu.max", encoding="ascii") as handle:
+        with Path("/sys/fs/cgroup/cpu.max").open(encoding="ascii") as handle:
             parts = handle.read().split()
         if len(parts) == 2 and parts[0] != "max":
             quota, period = int(parts[0]), int(parts[1])
@@ -19,11 +21,11 @@ def _read_cgroup_v2_limit() -> "int | None":
     return None
 
 
-def _read_cgroup_v1_limit() -> "int | None":
+def _read_cgroup_v1_limit() -> int | None:
     try:
-        with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", encoding="ascii") as quota_file:
+        with Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").open(encoding="ascii") as quota_file:
             quota = int(quota_file.read().strip())
-        with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us", encoding="ascii") as period_file:
+        with Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").open(encoding="ascii") as period_file:
             period = int(period_file.read().strip())
         if quota > 0 and period > 0:
             return max(1, quota // period)
@@ -32,7 +34,7 @@ def _read_cgroup_v1_limit() -> "int | None":
     return None
 
 
-def _cgroup_cpu_limit() -> "int | None":
+def _cgroup_cpu_limit() -> int | None:
     """Return the container CPU quota on Linux (cgroup v2, then v1), if present."""
     limit = _read_cgroup_v2_limit()
     return limit if limit is not None else _read_cgroup_v1_limit()
@@ -59,7 +61,7 @@ def _detect_available_cores() -> int:
 
 
 _DETECTED_CORES = _detect_available_cores()
-if _DETECTED_CORES < get_num_threads():
+if get_num_threads() > _DETECTED_CORES:
     set_num_threads(_DETECTED_CORES)
 
 

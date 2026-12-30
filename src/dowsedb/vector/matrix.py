@@ -1,4 +1,5 @@
 """Exact binary, int4, int8, int16, and float vector search over in-memory or mapped matrices."""
+
 from __future__ import annotations
 
 import numpy as np
@@ -27,7 +28,7 @@ _F32_EPS = np.finfo(np.float32).eps
 
 
 def workspace(conn) -> int:
-    pages, = conn.execute("PRAGMA cache_size").fetchone()
+    (pages,) = conn.execute("PRAGMA cache_size").fetchone()
     if pages < 0:
         return -pages * 1024
     return max(1, pages) * conn.execute("PRAGMA page_size").fetchone()[0]
@@ -74,10 +75,10 @@ def _pack_cosine(rows, norms, directory, budget, prefix: str):
     for start in range(0, count, width):
         stop = min(count, start + width)
         unit = rows[start:stop].astype(np.float64) / norms[start:stop, None]
-        dest = packed[start // PACKED_ROWS:(start + width) // PACKED_ROWS]
+        dest = packed[start // PACKED_ROWS : (start + width) // PACKED_ROWS]
         codes = np.zeros((len(dest), PACKED_ROWS, dim), dtype=np.int8)
         quant = np.clip(np.rint(unit / scales64), -127.0, 127.0).astype(np.int8)
-        codes.reshape(-1, dim)[:stop - start] = quant
+        codes.reshape(-1, dim)[: stop - start] = quant
         dest[:] = codes.swapaxes(1, 2)
     np.save(directory / f"{prefix}-scales.npy", scales)
     return (packed, scales), None
@@ -146,10 +147,10 @@ class BinaryMatrix(_VectorMatrix):
         self.words = rows.shape[1]
 
     @classmethod
-    def read(cls, conn, dim: int, directory=None) -> "BinaryMatrix":
+    def read(cls, conn, dim: int, directory=None) -> BinaryMatrix:
         byte_width = (dim + 7) // 8
         words = max(1, (byte_width + 7) // 8)
-        count, = conn.execute(
+        (count,) = conn.execute(
             "SELECT count(*) FROM vec_documents_binary v JOIN documents d ON d.rowid = v.rowid"
         ).fetchone()
         keys = _allocate(directory, "binary-rowids.npy", (count,), np.int64)
@@ -163,7 +164,7 @@ class BinaryMatrix(_VectorMatrix):
             )
             start = 0
             while batch := cursor.fetchmany(block):
-                ids, blobs = zip(*batch)
+                ids, blobs = zip(*batch, strict=True)
                 stop = start + len(batch)
                 keys[start:stop] = ids
                 raw = np.frombuffer(b"".join(blobs), dtype=np.uint8).reshape(len(batch), byte_width)
@@ -177,24 +178,30 @@ class BinaryMatrix(_VectorMatrix):
         return cls(keys, rows, byte_width)
 
     @classmethod
-    def open(cls, directory, dim: int) -> "BinaryMatrix":
+    def open(cls, directory, dim: int) -> BinaryMatrix:
         keys = _open_array(directory / "binary-rowids.npy")
         rows = _open_array(directory / "binary.npy")
         return cls(keys, rows, (dim + 7) // 8)
 
     def _query_words(self, blob: bytes) -> np.ndarray:
         padded = np.zeros(self.words * 8, dtype=np.uint8)
-        padded[:self.byte_width] = np.frombuffer(blob, dtype=np.uint8)
+        padded[: self.byte_width] = np.frombuffer(blob, dtype=np.uint8)
         return padded.view(np.uint64)
 
-    def search(self, query_blobs: list[bytes], k: int, _budget: int = 0, *, nprobe: "int | None" = None):
+    def search(
+        self,
+        query_blobs: list[bytes],
+        k: int,
+        _budget: int = 0,
+        *,
+        nprobe: int | None = None,  # noqa: ARG002 - accepted for matrix interface parity
+    ):
         if k <= 0 or len(self.rows) == 0 or not query_blobs:
             return [([], []) for _ in query_blobs]
         q_words = np.stack([self._query_words(blob) for blob in query_blobs])
         pos_mat, dist_mat = hamming_batch(self.rows, q_words, k)
         return [
-            (self.keys[pos_mat[i]].tolist(), dist_mat[i].tolist())
-            for i in range(len(query_blobs))
+            (self.keys[pos_mat[i]].tolist(), dist_mat[i].tolist()) for i in range(len(query_blobs))
         ]
 
     def score_rowids(self, query_blob: bytes, rowids, k: int):
@@ -252,11 +259,11 @@ class _CosineMatrix(_VectorMatrix):
         return np.frombuffer(blob, dtype=self._DTYPE)
 
     def _window_f32(self, window_rows):
-        return window_rows if self._DTYPE == np.float32 else window_rows.astype(np.float32)
+        return window_rows if self._DTYPE is np.float32 else window_rows.astype(np.float32)
 
     @classmethod
     def read(cls, conn, dim: int, directory=None):
-        count, = conn.execute(
+        (count,) = conn.execute(
             f"SELECT count(*) FROM {cls._TABLE} v JOIN documents d ON d.rowid = v.rowid"
         ).fetchone()
         width = cls._storage_width(dim)
@@ -273,7 +280,7 @@ class _CosineMatrix(_VectorMatrix):
             )
             start = 0
             while batch := cursor.fetchmany(block):
-                ids, blobs = zip(*batch)
+                ids, blobs = zip(*batch, strict=True)
                 stop = start + len(batch)
                 chunk = np.frombuffer(b"".join(blobs), dtype=cls._DTYPE).reshape(len(batch), width)
                 keys[start:stop] = ids
@@ -298,7 +305,10 @@ class _CosineMatrix(_VectorMatrix):
             if ivf is None:
                 scales_path = directory / f"{cls._PREFIX}-scales.npy"
                 if scales_path.exists():
-                    packed = (_open_array(directory / f"{cls._PREFIX}-i8.npy"), np.load(scales_path))
+                    packed = (
+                        _open_array(directory / f"{cls._PREFIX}-i8.npy"),
+                        np.load(scales_path),
+                    )
         return cls(keys, rows, norms, packed, ivf)
 
     def _exact_topk(self, candidates, query_f64, query_norm: float, limit: int):
@@ -314,16 +324,22 @@ class _CosineMatrix(_VectorMatrix):
     def _packed_search_one(self, query_f64, query_norm: float, unit_query, limit: int):
         packed_blocks, scales = self.packed
         scaled_query = (unit_query * scales.astype(np.float64)).astype(np.float32)
-        estimates = packed_scores(packed_blocks, scaled_query)[:len(self.rows)]
+        estimates = packed_scores(packed_blocks, scaled_query)[: len(self.rows)]
         top_indices = winners(estimates, limit)
-        lower_bound = float(cosine_similarities(self.rows, self.norms, query_f64, query_norm, top_indices).min())
+        lower_bound = float(
+            cosine_similarities(self.rows, self.norms, query_f64, query_norm, top_indices).min()
+        )
         # Exact top-k gives a true lower bound, so quantization error applies only on the candidate side.
-        error_margin = 0.5 * np.abs(scaled_query).sum(dtype=np.float64) + (len(scaled_query) + 8) * _F32_EPS
+        error_margin = (
+            0.5 * np.abs(scaled_query).sum(dtype=np.float64) + (len(scaled_query) + 8) * _F32_EPS
+        )
         cutoff = np.nextafter(np.float32(lower_bound - error_margin), np.float32(-np.inf))
         candidates = np.flatnonzero(estimates >= cutoff)
         return self._exact_topk(candidates, query_f64, query_norm, limit)
 
-    def _scan_one(self, query_f64, query_norm: float, unit_query, limit: int, nprobe: "int | None" = None):
+    def _scan_one(
+        self, query_f64, query_norm: float, unit_query, limit: int, nprobe: int | None = None
+    ):
         if len(self.rows) <= limit or not self.safe_f32:
             return self._exact_topk(None, query_f64, query_norm, limit)
         if self.ivf is not None:
@@ -366,10 +382,14 @@ class _CosineMatrix(_VectorMatrix):
         query_count = len(prepared_queries)
         dimension_count = len(prepared_queries[0][0])
         tolerance = (dimension_count + 8) * _F32_EPS
-        queries_f32 = np.stack([unit_query.astype(np.float32) for _, _, unit_query in prepared_queries])
+        queries_f32 = np.stack(
+            [unit_query.astype(np.float32) for _, _, unit_query in prepared_queries]
+        )
         best_positions = [np.empty(0, dtype=np.intp) for _ in range(query_count)]
         best_scores = [np.empty(0, dtype=np.float64) for _ in range(query_count)]
-        window_width = max(1, max(_MIN_WINDOW_BUDGET, budget) // (4 * query_count + dimension_count * 4 + 16))
+        window_width = max(
+            1, max(_MIN_WINDOW_BUDGET, budget) // (4 * query_count + dimension_count * 4 + 16)
+        )
         for start in range(0, row_count, window_width):
             stop = min(row_count, start + window_width)
             window_rows = self.rows[start:stop]
@@ -379,15 +399,24 @@ class _CosineMatrix(_VectorMatrix):
             if not np.all(window_inv_norms > 0.0):
                 window_scores[:, window_inv_norms == 0.0] = np.float32(-np.inf)
             for query_index in range(query_count):
-                local_hits = self._window_candidates(window_scores[query_index], best_scores[query_index], limit, tolerance)
+                local_hits = self._window_candidates(
+                    window_scores[query_index], best_scores[query_index], limit, tolerance
+                )
                 if len(local_hits):
                     candidates = start + local_hits
                     query_f64, query_norm, _ = prepared_queries[query_index]
                     exact_scores = self._cosine_sims(query_f64, query_norm, candidates)
                     best_positions[query_index], best_scores[query_index] = _merge_topk(
-                        best_positions[query_index], best_scores[query_index], candidates, exact_scores, limit
+                        best_positions[query_index],
+                        best_scores[query_index],
+                        candidates,
+                        exact_scores,
+                        limit,
                     )
-        return [(self.keys[pos].tolist(), sc.tolist()) for pos, sc in zip(best_positions, best_scores)]
+        return [
+            (self.keys[pos].tolist(), sc.tolist())
+            for pos, sc in zip(best_positions, best_scores, strict=True)
+        ]
 
     def _use_batch_sgemm(self, n_valid: int, k: int) -> bool:
         if n_valid <= 1 or not self.safe_f32 or len(self.rows) <= k:
@@ -410,7 +439,7 @@ class _CosineMatrix(_VectorMatrix):
         k: int,
         budget: int = _MIN_WINDOW_BUDGET,
         *,
-        nprobe: "int | None" = None,
+        nprobe: int | None = None,
     ):
         results = [([], []) for _ in query_blobs]
         if k <= 0 or len(self.rows) == 0:
@@ -420,13 +449,19 @@ class _CosineMatrix(_VectorMatrix):
             return results
         if self.ivf is not None and self.safe_f32 and len(self.rows) > k and len(valid_idx) > 1:
             batch_res = self.ivf.search_batch(
-                self.keys, self.rows, self.norms, prepared, k, max(_MIN_WINDOW_BUDGET, budget), nprobe=nprobe
+                self.keys,
+                self.rows,
+                self.norms,
+                prepared,
+                k,
+                max(_MIN_WINDOW_BUDGET, budget),
+                nprobe=nprobe,
             )
         elif self._use_batch_sgemm(len(valid_idx), k):
             batch_res = self._batch_sgemms(prepared, k, budget)
         else:
             batch_res = [self._scan_one(*item, k, nprobe=nprobe) for item in prepared]
-        for i, res in zip(valid_idx, batch_res):
+        for i, res in zip(valid_idx, batch_res, strict=True):
             results[i] = res
         return results
 

@@ -1,12 +1,12 @@
 """Batch document/query indexing, Tantivy synchronization, and metadata updates."""
+
 from __future__ import annotations
 
 import json
-import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import nullcontext
 from itertools import chain, islice
-from typing import Iterator
+from typing import TYPE_CHECKING
 
 import numpy as np
 from tqdm import tqdm
@@ -25,6 +25,8 @@ from .sqlite import (
 )
 from .tables import index_records
 
+if TYPE_CHECKING:
+    import sqlite3
 
 _EOF = object()
 
@@ -38,7 +40,7 @@ def index_rows(
     text_field: str,
     embedding_field: str,
     batch_size: int,
-    limit: "int | None",
+    limit: int | None,
     store_full_embeddings: bool,
     store_int8_embeddings: bool,
     store_int16_embeddings: bool = True,
@@ -48,7 +50,7 @@ def index_rows(
     decode_payload=None,
     in_batch: bool = False,
     batch_lexical_queue=None,
-    lang_field: "str | None" = "lang",
+    lang_field: str | None = "lang",
 ) -> None:
     """Ingest normalized rows into *table*, Tantivy (for documents), and vector tables."""
     precisions = ["binary"]
@@ -67,10 +69,17 @@ def index_rows(
         rows = islice(rows, max(0, limit))
 
     stored_lang_field = "" if not lang_field else str(lang_field)
-    progress = tqdm(rows, desc=f"Indexing {table}", unit="rows", unit_scale=True, total=limit, delay=0.2)
+    progress = tqdm(
+        rows, desc=f"Indexing {table}", unit="rows", unit_scale=True, total=limit, delay=0.2
+    )
     with progress:
         records = index_records(
-            progress, id_field, text_field, embedding_field, table == "queries", lang_field=stored_lang_field or None
+            progress,
+            id_field,
+            text_field,
+            embedding_field,
+            table == "queries",
+            lang_field=stored_lang_field or None,
         )
         # Repeated IDs take their last payload, text, and vector in each batch.
         first_batch = dict(islice(records, batch_size))
@@ -93,7 +102,9 @@ def index_rows(
         use_bulk = table == "documents" and lexical_store is not None and not in_tx
         stream_ctx = lexical_store.bulk_session(conn, decode_payload) if use_bulk else nullcontext()
         call_tx = savepoint(conn) if in_tx else nullcontext()
-        queue_mark = len(batch_lexical_queue) if in_batch and batch_lexical_queue is not None else None
+        queue_mark = (
+            len(batch_lexical_queue) if in_batch and batch_lexical_queue is not None else None
+        )
         try:
             with call_tx, stream_ctx as feed_lexical:
                 batch = first_batch
@@ -117,7 +128,7 @@ def _write_batch(
     conn: sqlite3.Connection,
     table: str,
     batch: dict,
-    precisions: "list[str]",
+    precisions: list[str],
     text_field: str,
     lang_field: str,
     model,
@@ -139,7 +150,9 @@ def _write_batch(
         id_rowids, existing = _flush_payloads(conn, table, payloads)
         if table == "queries":
             store_query_text_field(conn, text_field, batch)
-        _flush_vector_embeddings(conn, table, id_rowids, list(existing.values()), embeddings, precisions)
+        _flush_vector_embeddings(
+            conn, table, id_rowids, list(existing.values()), embeddings, precisions
+        )
         new_version = bump_lexical_version(conn) if table == "documents" else None
     if table == "documents":
         assert new_version is not None
@@ -152,7 +165,7 @@ def _encode_pending_texts(model, pending, embedding_batch, is_query: bool) -> No
     encoded_vectors = model.encode_queries(texts) if is_query else model.encode_documents(texts)
     if len(encoded_vectors) != len(pending):
         raise ValueError("Encoder returned a different number of vectors than input texts")
-    for (item_id, _), vector in zip(pending, encoded_vectors):
+    for (item_id, _), vector in zip(pending, encoded_vectors, strict=True):
         embedding_batch.append((item_id, np.asarray(vector, dtype=np.float32)))
 
 
@@ -160,7 +173,7 @@ def _flush_payloads(
     conn: sqlite3.Connection,
     table: str,
     payload_batch: list,
-) -> "tuple[dict[str, int], dict[str, int]]":
+) -> tuple[dict[str, int], dict[str, int]]:
     """Upsert *payload_batch* into *table*, preserving existing rowids."""
     item_ids = [row[0] for row in payload_batch]
     existing = rowids_for_ids(conn, table, item_ids)
@@ -184,10 +197,10 @@ def _flush_payloads(
 def _flush_vector_embeddings(
     conn: sqlite3.Connection,
     table: str,
-    id_rowids: "dict[str, int]",
-    existing_rowids: "list[int]",
+    id_rowids: dict[str, int],
+    existing_rowids: list[int],
     embedding_batch: list,
-    precisions: "list[str]",
+    precisions: list[str],
 ) -> None:
     """Replace all stored precisions for the affected payload row IDs."""
     deleted_any = False
@@ -206,7 +219,10 @@ def _flush_vector_embeddings(
             target_table = f"vec_{table}_{precision}"
             vector_storage.ensure_vector_table(conn, target_table, precision, dim)
             blobs = vector_storage.encode_batch(matrix, precision)
-            conn.executemany(f"INSERT INTO {target_table}(rowid,embedding) VALUES (?,?)", list(zip(ordered_rowids, blobs)))
+            conn.executemany(
+                f"INSERT INTO {target_table}(rowid,embedding) VALUES (?,?)",
+                list(zip(ordered_rowids, blobs, strict=True)),
+            )
     if table == "documents":
         affected = list(ordered_rowids)
         if deleted_any:
@@ -240,7 +256,9 @@ def update_metadata(
             if not isinstance(patch, Mapping) or protected_fields.intersection(patch):
                 raise ValueError("A metadata patch must be a mapping of non-indexed fields")
             doc_id = str(doc_id)
-            payload, stored_text_field, stored_lang_field = document_metadata_row(conn, doc_id, decode_payload)
+            payload, stored_text_field, stored_lang_field = document_metadata_row(
+                conn, doc_id, decode_payload
+            )
             row_protected = {stored_text_field}
             if protect_lang and stored_lang_field:
                 row_protected.add(stored_lang_field)
