@@ -1,6 +1,15 @@
-"""Exact binary, int4, int8, int16, and float vector search over in-memory or mapped matrices."""
+"""Exact binary, int4, int8, int16, and float vector search over matrices.
+
+This module defines the per-precision matrix classes (`BinaryMatrix`,
+`Int4Matrix`, `Int8Matrix`, `Int16Matrix`, and `FloatMatrix`) used by
+`dowsedb.storage.vector_store.VectorStore` to read from SQLite, persist or
+memory-map `.npy`/IVF sidecars, and run single, batched, and candidate-subset
+vector searches.
+"""
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -23,11 +32,24 @@ from .kernels import (
     winners,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+    from typing import Self
+
 _MIN_WINDOW_BUDGET = 16 * 1024 * 1024
 _F32_EPS = np.finfo(np.float32).eps
 
 
-def workspace(conn) -> int:
+def workspace(conn: Any) -> int:
+    """Estimate a safe memory window in bytes from SQLite's `PRAGMA cache_size`.
+
+    Args:
+        conn (Any): Active SQLite or `libsql` connection.
+
+    Returns:
+        int: Workspace byte budget derived from `cache_size` and `page_size`.
+    """
     (pages,) = conn.execute("PRAGMA cache_size").fetchone()
     if pages < 0:
         return -pages * 1024
@@ -118,7 +140,19 @@ class _VectorMatrix:
         self.rows = rows
         self._rowid_index = None
 
-    def positions_for_rowids(self, rowids) -> np.ndarray:
+    def positions_for_rowids(self, rowids: Sequence[int]) -> np.ndarray:
+        """Map document `rowids` to unique ascending row positions in this matrix.
+
+        Ascending row positions preserve deterministic tie-breaking by
+        ascending external document ID.
+
+        Args:
+            rowids (Sequence[int]): Document rowids to locate.
+
+        Returns:
+            numpy.ndarray: Sorted unique `intp` row positions present in
+                `self.keys`.
+        """
         if len(self.keys) == 0 or len(rowids) == 0:
             return np.empty(0, dtype=np.intp)
         if self._rowid_index is None:
@@ -139,15 +173,42 @@ class _VectorMatrix:
 
 
 class BinaryMatrix(_VectorMatrix):
-    """Exact Hamming search over 64-bit padded binary vectors."""
+    """Exact Hamming search over 64-bit padded binary document vectors.
 
-    def __init__(self, keys, rows, byte_width: int):
+    Attributes:
+        keys (numpy.ndarray): 1-D `int64` document rowids ordered by ascending
+            document ID.
+        rows (numpy.ndarray): 2-D `uint64` packed bit matrix `(N, words)`.
+        byte_width (int): Unpadded byte length per binary vector.
+        words (int): Number of 64-bit words per row.
+    """
+
+    def __init__(self, keys: np.ndarray, rows: np.ndarray, byte_width: int) -> None:
+        """Initialize a `BinaryMatrix` from rowid keys and packed bit rows.
+
+        Args:
+            keys (numpy.ndarray): 1-D `int64` document rowids.
+            rows (numpy.ndarray): 2-D `uint64` bit matrix of shape `(N, words)`.
+            byte_width (int): Unpadded byte width `(dim + 7) // 8`.
+        """
         super().__init__(keys, rows)
         self.byte_width = byte_width
         self.words = rows.shape[1]
 
     @classmethod
-    def read(cls, conn, dim: int, directory=None) -> BinaryMatrix:
+    def read(cls, conn: Any, dim: int, directory: Path | None = None) -> BinaryMatrix:
+        """Load `vec_documents_binary` from SQLite into memory or `.npy` files.
+
+        Args:
+            conn (Any): Active SQLite or `libsql` connection.
+            dim (int): Vector component count.
+            directory (Path | None): Optional sidecar directory for `.npy`
+                persistence, or `None` for in-memory arrays.
+
+        Returns:
+            BinaryMatrix: Loaded binary search matrix ordered by ascending
+                document ID.
+        """
         byte_width = (dim + 7) // 8
         words = max(1, (byte_width + 7) // 8)
         (count,) = conn.execute(
@@ -178,7 +239,21 @@ class BinaryMatrix(_VectorMatrix):
         return cls(keys, rows, byte_width)
 
     @classmethod
-    def open(cls, directory, dim: int) -> BinaryMatrix:
+    def open(cls, directory: Path, dim: int) -> BinaryMatrix:
+        """Open a persisted `BinaryMatrix` from `directory` via memory maps.
+
+        Args:
+            directory (Path): Sidecar directory holding `binary-rowids.npy` and
+                `binary.npy`.
+            dim (int): Vector component count.
+
+        Returns:
+            BinaryMatrix: Memory-mapped binary matrix.
+
+        Raises:
+            OSError: If required `.npy` files are missing or unreadable.
+            ValueError: If an `.npy` file is malformed.
+        """
         keys = _open_array(directory / "binary-rowids.npy")
         rows = _open_array(directory / "binary.npy")
         return cls(keys, rows, (dim + 7) // 8)
@@ -195,7 +270,19 @@ class BinaryMatrix(_VectorMatrix):
         _budget: int = 0,
         *,
         nprobe: int | None = None,  # noqa: ARG002 - accepted for matrix interface parity
-    ):
+    ) -> list[tuple[list[int], list[int]]]:
+        """Find the exact `k` smallest Hamming distances for each query BLOB.
+
+        Args:
+            query_blobs (list[bytes]): Packed binary query BLOBs.
+            k (int): Maximum number of hits per query.
+            _budget (int): Unused workspace byte budget for interface parity.
+            nprobe (int | None): Unused IVF parameter for interface parity.
+
+        Returns:
+            list[tuple[list[int], list[int]]]: Per-query `(rowids, distances)`
+                pairs ranked by ascending Hamming distance.
+        """
         if k <= 0 or len(self.rows) == 0 or not query_blobs:
             return [([], []) for _ in query_blobs]
         q_words = np.stack([self._query_words(blob) for blob in query_blobs])
@@ -204,7 +291,19 @@ class BinaryMatrix(_VectorMatrix):
             (self.keys[pos_mat[i]].tolist(), dist_mat[i].tolist()) for i in range(len(query_blobs))
         ]
 
-    def score_rowids(self, query_blob: bytes, rowids, k: int):
+    def score_rowids(
+        self, query_blob: bytes, rowids: Sequence[int], k: int
+    ) -> tuple[list[int], list[int]]:
+        """Score a candidate subset of document rowids by Hamming distance.
+
+        Args:
+            query_blob (bytes): Packed binary query BLOB.
+            rowids (Sequence[int]): Candidate document rowids to evaluate.
+            k (int): Maximum number of top hits to return.
+
+        Returns:
+            tuple[list[int], list[int]]: Ranked `(rowids, distances)` pair.
+        """
         if k <= 0:
             return [], []
         positions = self.positions_for_rowids(rowids)
@@ -262,7 +361,20 @@ class _CosineMatrix(_VectorMatrix):
         return window_rows if self._DTYPE is np.float32 else window_rows.astype(np.float32)
 
     @classmethod
-    def read(cls, conn, dim: int, directory=None):
+    def read(cls, conn: Any, dim: int, directory: Path | None = None) -> Self:
+        """Load this precision's document vectors from SQLite into memory or `.npy` files.
+
+        For `Int16Matrix` and `FloatMatrix` with a `directory`, also builds
+        transposed `int8` SIMD blocks or an `IVFIndex` when `N >= IVF_MIN_DOCS`.
+
+        Args:
+            conn (Any): Active SQLite or `libsql` connection.
+            dim (int): Vector component count.
+            directory (Path | None): Optional sidecar directory for persistence.
+
+        Returns:
+            Self: Loaded cosine search matrix ordered by ascending document ID.
+        """
         (count,) = conn.execute(
             f"SELECT count(*) FROM {cls._TABLE} v JOIN documents d ON d.rowid = v.rowid"
         ).fetchone()
@@ -295,7 +407,20 @@ class _CosineMatrix(_VectorMatrix):
         return cls(keys, rows, norms, packed, ivf)
 
     @classmethod
-    def open(cls, directory, _dim: int = 0):
+    def open(cls, directory: Path, _dim: int = 0) -> Self:
+        """Open a persisted cosine matrix (and packed/IVF sidecars) from `directory`.
+
+        Args:
+            directory (Path): Sidecar directory holding `<prefix>*.npy` files.
+            _dim (int): Unused dimension argument for interface parity.
+
+        Returns:
+            Self: Memory-mapped cosine search matrix.
+
+        Raises:
+            OSError: If required `.npy` files are missing or unreadable.
+            ValueError: If an `.npy` file is malformed.
+        """
         keys = _open_array(directory / f"{cls._PREFIX}-rowids.npy")
         rows = _open_array(directory / f"{cls._PREFIX}.npy")
         norms = _open_array(directory / f"{cls._PREFIX}-norms.npy")
@@ -440,7 +565,23 @@ class _CosineMatrix(_VectorMatrix):
         budget: int = _MIN_WINDOW_BUDGET,
         *,
         nprobe: int | None = None,
-    ):
+    ) -> list[tuple[list[int], list[float]]]:
+        """Find the top-`k` highest cosine similarities for each query BLOB.
+
+        Exact by default. When an `IVFIndex` is attached and `nprobe` is set,
+        probes the `nprobe` closest clusters instead of scanning all blocks.
+
+        Args:
+            query_blobs (list[bytes]): Query vector BLOBs matching this matrix's
+                precision.
+            k (int): Maximum number of hits per query.
+            budget (int): Workspace memory budget in bytes for batched scans.
+            nprobe (int | None): Optional positive IVF cluster probe count.
+
+        Returns:
+            list[tuple[list[int], list[float]]]: Per-query `(rowids, scores)`
+                pairs ranked by descending cosine similarity.
+        """
         results = [([], []) for _ in query_blobs]
         if k <= 0 or len(self.rows) == 0:
             return results
@@ -465,7 +606,20 @@ class _CosineMatrix(_VectorMatrix):
             results[i] = res
         return results
 
-    def score_rowids(self, query_blob: bytes, rowids, k: int):
+    def score_rowids(
+        self, query_blob: bytes, rowids: Sequence[int], k: int
+    ) -> tuple[list[int], list[float]]:
+        """Score a candidate subset of document rowids by exact `float64` cosine.
+
+        Args:
+            query_blob (bytes): Query vector BLOB matching this matrix's
+                precision.
+            rowids (Sequence[int]): Candidate document rowids to evaluate.
+            k (int): Maximum number of top hits to return.
+
+        Returns:
+            tuple[list[int], list[float]]: Ranked `(rowids, scores)` pair.
+        """
         if k <= 0:
             return [], []
         prepared = _prepare_query(self._decode_query(query_blob))
@@ -479,6 +633,8 @@ class _CosineMatrix(_VectorMatrix):
 
 
 class Int4Matrix(_CosineMatrix):
+    """Exact cosine search over packed signed 4-bit (`int4`) document vectors."""
+
     _PREFIX = "int4"
     _TABLE = "vec_documents_int4"
     _DTYPE = np.uint8
@@ -505,12 +661,16 @@ class Int4Matrix(_CosineMatrix):
 
 
 class Int8Matrix(_CosineMatrix):
+    """Exact cosine search over signed 8-bit (`int8`) document vectors."""
+
     _PREFIX = "int8"
     _TABLE = "vec_documents_int8"
     _DTYPE = np.int8
 
 
 class Int16Matrix(_CosineMatrix):
+    """Exact and IVF-accelerated cosine search over signed `int16` vectors."""
+
     _PREFIX = "int16"
     _TABLE = "vec_documents_int16"
     _DTYPE = np.int16
@@ -518,16 +678,21 @@ class Int16Matrix(_CosineMatrix):
 
 
 class FloatMatrix(_CosineMatrix):
+    """Exact and IVF-accelerated cosine search over `float32` document vectors."""
+
     _PREFIX = "float"
     _TABLE = "vec_documents_float"
     _DTYPE = np.float32
     _PACK_SIDECAR = True
 
 
-MATRIX_CLASSES = {
+MATRIX_CLASSES: dict[
+    str, type[BinaryMatrix | Int4Matrix | Int8Matrix | Int16Matrix | FloatMatrix]
+] = {
     "binary": BinaryMatrix,
     "int4": Int4Matrix,
     "int8": Int8Matrix,
     "int16": Int16Matrix,
     "float": FloatMatrix,
 }
+"""Registry mapping each canonical precision name to its matrix class."""

@@ -45,10 +45,11 @@ jobs:
     needs: version
     if: >-
       always() && !cancelled() &&
-      (github.event_name == 'pull_request' || needs.version.outputs.release == 'true')
+      (github.event_name == 'pull_request' || needs.version.result == 'success')
     uses: ./.github/workflows/pmg.yml
     with:
       version: ${{ needs.version.outputs.version }}
+      docs_only: ${{ github.event_name == 'push' && needs.version.outputs.release != 'true' }}
 
   test:
     name: Test ${{ matrix.target.id }}
@@ -106,9 +107,70 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
 
+  build-docs:
+    name: Build documentation
+    needs: [version, dependencies, test]
+    if: >-
+      always() && !cancelled() && needs.dependencies.result == 'success' &&
+      (
+        (github.event_name == 'pull_request' && needs.test.result == 'success') ||
+        (github.event_name == 'push' && needs.version.outputs.release == 'true' && needs.test.result == 'success') ||
+        (github.event_name == 'push' && needs.version.outputs.release != 'true' && needs.version.result == 'success')
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      UV_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: python-dependencies-docs
+      - name: Extract guarded dependencies
+        run: mkdir guarded && tar -xzf python-dependencies.tar.gz -C guarded
+      - name: Set release version
+        if: env.RELEASE_VERSION != ''
+        run: |
+          sed -i.bak "/^\[project\]/,/^\[/ s/^version = \"[^\"]*\"[[:space:]]*\$/version = \"$RELEASE_VERSION\"/" pyproject.toml
+          rm pyproject.toml.bak
+          grep -qx "version = \"$RELEASE_VERSION\"" pyproject.toml
+      - name: Install dowsedb and pdoc3
+        run: |
+          # Python itself comes from GitHub, not from a package registry.
+          UV_OFFLINE=false uv python install 3.15
+          uv venv --python 3.15 --python-preference only-managed
+          uv pip install --no-index --find-links guarded/wheelhouse --require-hashes -r guarded/requirements.txt
+          # Install the built package, not the source tree.
+          uv pip install --no-index --no-deps --no-build-isolation .
+      - name: Build documentation
+        run: |
+          uv run --no-project --python .venv pdoc --html --output-dir docs dowsedb
+          test -f docs/dowsedb/index.html
+      - name: Configure GitHub Pages
+        if: github.event_name == 'push'
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - name: Upload Pages artifact
+        if: github.event_name == 'push'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ./docs/dowsedb
+
   release:
     name: Publish release
-    needs: [version, build]
+    needs: [version, build, build-docs]
     if: github.event_name == 'push' && needs.version.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -181,3 +243,23 @@ jobs:
           extra_plugins: |
             @semantic-release/exec@7.1.0
             @semantic-release/git@11.0.1
+
+  deploy-docs:
+    name: Deploy documentation
+    needs: [version, build-docs, release]
+    if: >-
+      always() && !cancelled() && github.event_name == 'push' &&
+      needs.build-docs.result == 'success' &&
+      (needs.version.outputs.release != 'true' || needs.release.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -372,6 +372,15 @@ uv run pytest
 step — any command after it (`uv run pytest`, `uv run python -m dowsedb.cli --help`,
 `uv run python your_script.py`) runs inside the project's venv.
 
+To build HTML API documentation locally with `pdoc3`:
+
+```bash
+uv pip install -e ".[docs]"
+uv run --no-project --python .venv pdoc --html --output-dir docs dowsedb
+```
+
+Open `docs/dowsedb/index.html` in a browser to read the generated reference.
+
 ## Configuring local embedding inference
 
 `SentenceEmbedding` accepts keyword-only `device`, `backend`, `revision` and
@@ -392,6 +401,7 @@ Add extras to the release wheel URL, for example
 (the same requirement works with `uv pip install`):
 
 - `dense` — dense/hybrid search via `sentence-transformers`
+- `docs` — HTML API documentation via `pdoc3`
 - `eval` — `Run.to_dataframe()` via `pandas`
 - `libsql` — opt-in `libsql` backend for Turso embedded replicas
 - `all` — `dense` + `eval`

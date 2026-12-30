@@ -1,12 +1,17 @@
-"""Batch document/query indexing, Tantivy synchronization, and metadata updates."""
+"""Batch document and query indexing, Tantivy synchronization, and metadata updates.
+
+This module executes atomic per-batch SQLite writes that preserve existing
+rowids, update vector tables and change logs, queue or stream Tantivy updates,
+compact Tantivy segments, and patch non-indexed document metadata fields.
+"""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import nullcontext
 from itertools import chain, islice
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from tqdm import tqdm
@@ -33,7 +38,7 @@ _EOF = object()
 
 def index_rows(
     conn: sqlite3.Connection,
-    rows: Iterator[dict],
+    rows: Iterator[dict[str, Any]],
     *,
     table: str,
     id_field: str,
@@ -45,14 +50,47 @@ def index_rows(
     store_int8_embeddings: bool,
     store_int16_embeddings: bool = True,
     store_int4_embeddings: bool = False,
-    model,
-    lexical_store=None,
-    decode_payload=None,
+    model: Any,
+    lexical_store: Any = None,
+    decode_payload: Callable[[Any], Any] | None = None,
     in_batch: bool = False,
-    batch_lexical_queue=None,
+    batch_lexical_queue: list[Any] | None = None,
     lang_field: str | None = "lang",
 ) -> None:
-    """Ingest normalized rows into *table*, Tantivy (for documents), and vector tables."""
+    """Ingest rows into SQLite `table`, Tantivy (for documents), and vector tables.
+
+    Updates rows, `lexical_version`, `vector_version`, and `dowse_vector_log`
+    in one transaction per batch. Duplicate IDs within one batch keep their
+    last value.
+
+    Args:
+        conn (sqlite3.Connection): Writable SQLite or `libsql` connection.
+        rows (Iterator[dict[str, Any]]): Stream of row dictionaries.
+        table (str): Target table (`"documents"` or `"queries"`).
+        id_field (str): External ID key in each row.
+        text_field (str): Text key in each row.
+        embedding_field (str): Optional precomputed vector key in each row.
+        batch_size (int): Positive number of rows per write batch.
+        limit (int | None): Optional maximum number of rows to consume.
+        store_full_embeddings (bool): Persist `float32` vectors.
+        store_int8_embeddings (bool): Persist `int8` vectors.
+        store_int16_embeddings (bool): Persist `int16` vectors.
+        store_int4_embeddings (bool): Persist packed `int4` vectors.
+        model (Any): Optional embedding model for on-the-fly encoding.
+        lexical_store (Any): `TantivyStore` for document indexing, or `None`.
+        decode_payload (Callable[[Any], Any] | None): JSON decoder for rebuilds.
+        in_batch (bool): `True` when called inside `Index.batch()`.
+        batch_lexical_queue (list[Any] | None): Queue collecting Tantivy updates
+            until `Index.batch()` commits.
+        lang_field (str | None): Optional per-document language field name.
+
+    Raises:
+        ValueError: If `batch_size < 1`, an embedding is invalid, or the model
+            returns a mismatched number of vectors.
+        KeyError: If a row misses `id_field` (or `text_field` for documents).
+        sqlite3.OperationalError: If vector dimensions do not match existing
+            vector tables.
+    """
     precisions = ["binary"]
     if store_int4_embeddings:
         precisions.append("int4")
@@ -231,23 +269,53 @@ def _flush_vector_embeddings(
             record_vector_changes(conn, affected)
 
 
-def optimize_fts(conn: sqlite3.Connection, lexical_store, decode_payload) -> None:
-    """Merge Tantivy index segments without invalidating cached vector matrices."""
+def optimize_fts(
+    conn: sqlite3.Connection, lexical_store: Any, decode_payload: Callable[[Any], Any]
+) -> None:
+    """Merge Tantivy index segments without invalidating cached vector matrices.
+
+    Args:
+        conn (sqlite3.Connection): Active SQLite or `libsql` connection.
+        lexical_store (Any): `TantivyStore` managing the full-text index.
+        decode_payload (Callable[[Any], Any]): JSON payload decoder.
+    """
     lexical_store.optimize(conn, decode_payload)
 
 
 def update_metadata(
     conn: sqlite3.Connection,
-    documents: Mapping,
-    vector_store,
-    updates: Mapping,
+    documents: Mapping[str, Any],
+    vector_store: Any,
+    updates: Mapping[str, Mapping[str, Any]],
     *,
     id_field: str = "id",
     text_field: str = "text",
     embedding_field: str = "emb",
     protect_lang: bool = False,
 ) -> None:
-    """Patch top-level document fields in one transaction, preserving indexed text and vectors."""
+    """Patch non-indexed document fields in one transaction.
+
+    Updates top-level keys in `documents.payload` without modifying Tantivy or
+    vector tables, and adjusts `vector_store.ignored_changes` so cached vector
+    sidecars stay warm.
+
+    Args:
+        conn (sqlite3.Connection): Writable SQLite or `libsql` connection.
+        documents (Mapping[str, Any]): `PayloadTable` view for `documents`.
+        vector_store (Any): `VectorStore` tracking ignored SQLite change counts.
+        updates (Mapping[str, Mapping[str, Any]]): Mapping from document ID to
+            top-level metadata field updates.
+        id_field (str): ID field name used during indexing.
+        text_field (str): Text field name used during indexing.
+        embedding_field (str): Embedding field name used during indexing.
+        protect_lang (bool): Reject patches touching each document's stored
+            `lang_field` when per-document stemming is enabled.
+
+    Raises:
+        KeyError: If any document ID in `updates` is missing.
+        ValueError: If a patch is not a mapping, modifies a protected indexed
+            field, or uses mismatched `id_field` or `text_field`.
+    """
     protected_fields = {id_field, text_field, embedding_field}
     decode_payload = getattr(documents, "_decode", json.loads)
     changes_before = total_changes(conn)

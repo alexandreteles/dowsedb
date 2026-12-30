@@ -1,8 +1,14 @@
-"""Interactive and batch search orchestration across lexical, semantic, and hybrid modes."""
+"""Interactive and batch search orchestration across lexical, semantic, and hybrid modes.
+
+This module implements `search_one` and `batch_search`, keeping option
+validation, reranking, score preservation, and tie-breaking consistent across
+interactive and batch workflows.
+"""
 
 from __future__ import annotations
 
 from itertools import islice
+from typing import TYPE_CHECKING, Any
 
 from tqdm import tqdm
 
@@ -27,6 +33,9 @@ from .queries import (
     stream_candidate_scores,
 )
 
+if TYPE_CHECKING:
+    from ..core import Index
+
 
 def _validate_search_limits(
     top_k: int,
@@ -48,7 +57,7 @@ def _validate_search_limits(
 
 
 def search_one(
-    index,
+    index: Index,
     query: str,
     *,
     mode: str = "lexical",
@@ -59,13 +68,47 @@ def search_one(
     candidate_limit: int = 50,
     rrf_k: int = 60,
     raw: bool = False,
-    query_embedding=None,
+    query_embedding: Any = None,
     nprobe: int | None = None,
     fuzzy: bool | int = False,
     prefix: bool = False,
     language: str | None = None,
 ) -> list[SearchResult]:
-    """Execute a single interactive search query against *index*."""
+    """Run one interactive search query against `index`.
+
+    Args:
+        index (Index): Open `dowsedb.core.Index` instance.
+        query (str): Query text.
+        mode (str): Retrieval mode: `"lexical"`, `"semantic"`, or `"hybrid"`.
+        top_k (int): Non-negative maximum number of hits to return.
+        rerank (bool | str): Second-stage vector reranking precision (`False`,
+            `True` for `"int16"`, or a precision name).
+        precision (str): First-stage vector precision for semantic and hybrid
+            modes (`"binary"`, `"int4"`, `"int8"`, `"int16"`, or `"float"`).
+        rerank_depth (int): Non-negative number of first-stage candidates to
+            rerank.
+        candidate_limit (int): Non-negative number of hits per branch in
+            hybrid fusion.
+        rrf_k (int): Positive Reciprocal Rank Fusion smoothing constant.
+        raw (bool): Interpret `query` as Tantivy query syntax.
+        query_embedding (Any): Optional 1-D finite float query vector.
+        nprobe (int | None): Optional positive IVF cluster probe count for
+            approximate `int16` or `float` search.
+        fuzzy (bool | int): Lexical Levenshtein edit distance (`False`/`0`,
+            `True`/`1`, or `2`).
+        prefix (bool): Enable lexical prefix matching on word fields.
+        language (str | None): Optional query language hint.
+
+    Returns:
+        list[SearchResult]: Ranked search results with document payloads.
+
+    Raises:
+        ValueError: If any search parameter or `query_embedding` is invalid,
+            or if `rerank` equals `precision` in semantic mode.
+        RuntimeError: If a required document vector index or query encoder is
+            missing.
+        sqlite3.OperationalError: If vector dimensions do not match.
+    """
     rerank_with = normalize_rerank(rerank)
     nprobe = validate_nprobe(nprobe)
     _validate_search_limits(top_k, rerank_depth, candidate_limit, rrf_k, mode, rerank_with)
@@ -131,7 +174,7 @@ def search_one(
 
 
 def batch_search(
-    index,
+    index: Index,
     queries: str | list[str] | None = None,
     *,
     mode: str = "lexical",
@@ -148,7 +191,47 @@ def batch_search(
     prefix: bool = False,
     language: str | None = None,
 ) -> Run:
-    """Execute stored queries in batch against *index* and return a :class:`Run`."""
+    """Run stored queries in batch against `index` and return a `Run`.
+
+    Uses compatible stored query vectors before calling the attached model.
+    Committed semantic batch searches use tiled matrix and IVF kernels.
+
+    Args:
+        index (Index): Open `dowsedb.core.Index` instance.
+        queries (str | list[str] | None): Single query ID, list of query IDs,
+            or `None` to run every stored query.
+        mode (str): Retrieval mode: `"lexical"`, `"semantic"`, or `"hybrid"`.
+        top_k (int): Non-negative maximum number of hits per query.
+        rerank (bool | str): Second-stage vector reranking precision (`False`,
+            `True` for `"int16"`, or a precision name).
+        precision (str): First-stage vector precision for semantic and hybrid
+            modes.
+        rerank_depth (int): Non-negative number of first-stage candidates to
+            rerank.
+        candidate_limit (int): Non-negative number of hits per branch in
+            hybrid fusion.
+        rrf_k (int): Positive Reciprocal Rank Fusion smoothing constant.
+        raw (bool): Interpret stored query text as Tantivy query syntax.
+        include_documents (bool): Include decoded `document` dicts on each
+            `SearchResult`.
+        nprobe (int | None): Optional positive IVF cluster probe count for
+            approximate `int16` or `float` search.
+        fuzzy (bool | int): Lexical Levenshtein edit distance (`False`/`0`,
+            `True`/`1`, or `2`).
+        prefix (bool): Enable lexical prefix matching on word fields.
+        language (str | None): Optional query language hint.
+
+    Returns:
+        Run: Mapping `{query_id: [SearchResult, ...]}`.
+
+    Raises:
+        ValueError: If any search parameter is invalid, a stored query lacks
+            required text or vectors, or `rerank` equals `precision` in
+            semantic mode.
+        RuntimeError: If a required document vector index or query encoder is
+            missing.
+        sqlite3.OperationalError: If vector dimensions do not match.
+    """
     rerank_with = normalize_rerank(rerank)
     nprobe = validate_nprobe(nprobe)
     if mode not in ("lexical", "semantic", "hybrid"):

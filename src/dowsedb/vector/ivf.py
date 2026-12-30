@@ -1,6 +1,13 @@
-"""High-level IVFIndex orchestration over clustered 8-bit packed float vector sidecars."""
+"""High-level `IVFIndex` orchestration over clustered 8-bit packed vector sidecars.
+
+`IVFIndex` wraps spherical e-means cluster centroids, spherical-cap block
+bounds, and 64-lane packed `int8` blocks to accelerate both exact cosine search
+and approximate `nprobe` search on `int16` and `float` matrices.
+"""
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -25,6 +32,10 @@ from .packed import (
 )
 from .parallel import parallel_enabled
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from pathlib import Path
+
 __all__ = ["IVF_MIN_DOCS", "IVFIndex"]
 
 _F32_EPS = float(np.finfo(np.float32).eps)
@@ -33,18 +44,46 @@ _QUERY_TILE_BYTES = 128 * 1024
 
 
 class IVFIndex:
-    """Clustered 8-bit packed float index supporting exact pruning and opt-in nprobe."""
+    """Clustered 8-bit packed vector index supporting exact pruning and `nprobe`.
+
+    Attributes:
+        packed (numpy.ndarray): 3-D `int8` packed SIMD blocks `(B, dim, 64)`.
+        scales (numpy.ndarray): 1-D `float32` per-dimension quantization scales.
+        scales_f64 (numpy.ndarray): 1-D `float64` copy of `scales`.
+        block_positions (numpy.ndarray): 2-D `int32` original row indices
+            `(B, 64)`.
+        block_lengths (numpy.ndarray): 1-D `uint8` valid lane counts per block.
+        centroids (numpy.ndarray): 2-D `float32` spherical e-means centroids
+            `(C, dim)`.
+        centroid_norms (numpy.ndarray): 1-D `float64` centroid L2 norms.
+        cluster_block_offsets (numpy.ndarray): 1-D `int64` CSR block offsets
+            `(C + 1,)`.
+        block_bounds (numpy.ndarray): 2-D `float32` `(cos, sin)` spherical-cap
+            bounds `(B, 2)`.
+        cluster_count (int): Number of non-empty clusters `C`.
+    """
 
     def __init__(
         self,
-        packed_blocks,
-        scales,
-        block_positions,
-        block_lengths,
-        centroids,
-        cluster_block_offsets,
-        block_bounds,
-    ):
+        packed_blocks: np.ndarray,
+        scales: np.ndarray,
+        block_positions: np.ndarray,
+        block_lengths: np.ndarray,
+        centroids: np.ndarray,
+        cluster_block_offsets: np.ndarray,
+        block_bounds: np.ndarray,
+    ) -> None:
+        """Create an `IVFIndex` from packed cluster arrays.
+
+        Args:
+            packed_blocks (numpy.ndarray): 3-D `int8` packed SIMD blocks.
+            scales (numpy.ndarray): 1-D `float32` per-dimension scales.
+            block_positions (numpy.ndarray): 2-D `int32` block-to-row indices.
+            block_lengths (numpy.ndarray): 1-D `uint8` valid lane counts.
+            centroids (numpy.ndarray): 2-D `float32` cluster centroids.
+            cluster_block_offsets (numpy.ndarray): 1-D `int64` CSR block offsets.
+            block_bounds (numpy.ndarray): 2-D `float32` spherical-cap bounds.
+        """
         self.packed = packed_blocks
         self.scales = scales
         self.scales_f64 = scales.astype(np.float64)
@@ -58,14 +97,48 @@ class IVFIndex:
 
     @classmethod
     def build(
-        cls, rows, norms, coordinate_peaks, directory, memory_budget, prefix: str = "float"
+        cls,
+        rows: np.ndarray,
+        norms: np.ndarray,
+        coordinate_peaks: np.ndarray,
+        directory: Path,
+        memory_budget: int,
+        prefix: str = "float",
     ) -> IVFIndex:
+        """Train spherical e-means clusters and persist IVF files in `directory`.
+
+        Args:
+            rows (numpy.ndarray): 2-D document vector matrix `(N, dim)`.
+            norms (numpy.ndarray): 1-D positive `float64` L2 row norms.
+            coordinate_peaks (numpy.ndarray): 1-D `float64` per-dimension
+                maximum absolute unit-vector values.
+            directory (Path): Destination sidecar directory.
+            memory_budget (int): Workspace memory budget in bytes.
+            prefix (str): Filename prefix (`"int16"` or `"float"`).
+
+        Returns:
+            IVFIndex: Newly built `IVFIndex` backed by memory-mapped files.
+        """
         return cls(
             *build_ivf_files(rows, norms, coordinate_peaks, directory, memory_budget, prefix=prefix)
         )
 
     @classmethod
-    def open(cls, directory, open_array, prefix: str = "float") -> IVFIndex | None:
+    def open(
+        cls, directory: Path, open_array: Callable[[Path], np.ndarray], prefix: str = "float"
+    ) -> IVFIndex | None:
+        """Open an existing on-disk `IVFIndex` from `directory`, or return `None`.
+
+        Args:
+            directory (Path): Sidecar directory containing IVF `.npy` files.
+            open_array (Callable[[Path], numpy.ndarray]): Loader opening large
+                arrays (typically read-only `numpy.load(..., mmap_mode="r")`).
+            prefix (str): Filename prefix (`"int16"` or `"float"`).
+
+        Returns:
+            IVFIndex | None: Loaded `IVFIndex`, or `None` when no centroid file
+                exists for `prefix`.
+        """
         if not (directory / f"{prefix}-centroids.npy").exists():
             return None
         return cls(
@@ -87,8 +160,30 @@ class IVFIndex:
         return scaled_query, error_margin
 
     def candidates_exact_one(
-        self, rows, norms, query_f64, query_norm: float, unit_query, limit: int
+        self,
+        rows: np.ndarray,
+        norms: np.ndarray,
+        query_f64: np.ndarray,
+        query_norm: float,
+        unit_query: np.ndarray,
+        limit: int,
     ) -> np.ndarray:
+        """Return candidate row positions guaranteed to contain the exact top-`limit`.
+
+        Uses spherical-cap upper bounds and quantized block error margins to
+        prune unreachable blocks without losing exact cosine accuracy.
+
+        Args:
+            rows (numpy.ndarray): 2-D base document vectors.
+            norms (numpy.ndarray): 1-D `float64` base row norms.
+            query_f64 (numpy.ndarray): 1-D `float64` query vector.
+            query_norm (float): L2 norm of `query_f64`.
+            unit_query (numpy.ndarray): 1-D unit-normalized `float64` query.
+            limit (int): Target top-`k` hit count.
+
+        Returns:
+            numpy.ndarray: Sorted 1-D `int32` candidate row positions.
+        """
         scaled_query, error_margin = self._scale_query(unit_query)
         lower_bound, block_keep_mask, active_blocks = seed_and_build_mask(
             self.centroids,
@@ -120,8 +215,31 @@ class IVFIndex:
         )
 
     def candidates_approx_one(
-        self, rows, norms, query_f64, query_norm: float, unit_query, limit: int, nprobe: int
+        self,
+        rows: np.ndarray,
+        norms: np.ndarray,
+        query_f64: np.ndarray,
+        query_norm: float,
+        unit_query: np.ndarray,
+        limit: int,
+        nprobe: int,
     ) -> np.ndarray:
+        """Return candidate row positions from the `nprobe` nearest clusters.
+
+        Falls back to `candidates_exact_one` when `nprobe >= self.cluster_count`.
+
+        Args:
+            rows (numpy.ndarray): 2-D base document vectors.
+            norms (numpy.ndarray): 1-D `float64` base row norms.
+            query_f64 (numpy.ndarray): 1-D `float64` query vector.
+            query_norm (float): L2 norm of `query_f64`.
+            unit_query (numpy.ndarray): 1-D unit-normalized `float64` query.
+            limit (int): Target top-`k` hit count.
+            nprobe (int): Positive number of nearest clusters to probe.
+
+        Returns:
+            numpy.ndarray: Sorted 1-D `int32` candidate row positions.
+        """
         if nprobe >= self.cluster_count:
             return self.candidates_exact_one(rows, norms, query_f64, query_norm, unit_query, limit)
         scaled_query, error_margin = self._scale_query(unit_query)
@@ -290,14 +408,31 @@ class IVFIndex:
 
     def search_batch(
         self,
-        keys,
-        rows,
-        norms,
-        prepared_queries,
+        keys: np.ndarray,
+        rows: np.ndarray,
+        norms: np.ndarray,
+        prepared_queries: Sequence[tuple[np.ndarray, float, np.ndarray]],
         limit: int,
         budget: int,
         nprobe: int | None = None,
-    ):
+    ) -> list[tuple[list[int], list[float]]]:
+        """Run exact or approximate `nprobe` IVF search across a batch of queries.
+
+        Args:
+            keys (numpy.ndarray): 1-D `int64` document rowids aligned with `rows`.
+            rows (numpy.ndarray): 2-D base document vectors.
+            norms (numpy.ndarray): 1-D `float64` base row norms.
+            prepared_queries (Sequence[tuple[numpy.ndarray, float, numpy.ndarray]]):
+                `(query_f64, query_norm, unit_query)` tuples.
+            limit (int): Maximum number of hits per query.
+            budget (int): Workspace memory budget in bytes for query tiling.
+            nprobe (int | None): Optional positive cluster probe count; omit
+                for exact search.
+
+        Returns:
+            list[tuple[list[int], list[float]]]: Per-query `(rowids, scores)`
+                pairs ranked by descending cosine similarity.
+        """
         queries_f64 = np.ascontiguousarray(np.stack([item[0] for item in prepared_queries]))
         query_norms = np.array([item[1] for item in prepared_queries], dtype=np.float64)
         unit_queries = np.ascontiguousarray(np.stack([item[2] for item in prepared_queries]))

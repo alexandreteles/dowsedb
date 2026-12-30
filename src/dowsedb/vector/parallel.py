@@ -1,4 +1,8 @@
-"""Automatic CPU core detection and parallel dispatch gating for Numba kernels."""
+"""Automatic CPU core detection and parallel dispatch gating for Numba kernels.
+
+Reads `NUMBA_NUM_THREADS`, Linux scheduler affinity, and cgroup v2/v1 CPU
+quotas on import so Numba threads stay within container CPU limits.
+"""
 
 from __future__ import annotations
 
@@ -66,10 +70,24 @@ if get_num_threads() > _DETECTED_CORES:
 
 
 def available_cores() -> int:
-    """Return the active CPU core count available to Numba kernels."""
+    """Return the active CPU core count available to Numba kernels.
+
+    Returns:
+        int: Positive thread count bounded by detected cores and
+            `numba.get_num_threads()`.
+    """
     return max(1, min(_DETECTED_CORES, int(get_num_threads())))
 
 
 def parallel_enabled(work_units: int, threshold: int) -> bool:
-    """True when >1 core is available and *work_units* justifies parallel dispatch."""
+    """Return `True` when multiple cores are active and work meets `threshold`.
+
+    Args:
+        work_units (int): Estimated number of loop operations or rows.
+        threshold (int): Minimum `work_units` required to justify parallel
+            thread dispatch.
+
+    Returns:
+        bool: `True` if `available_cores() > 1` and `work_units >= threshold`.
+    """
     return available_cores() > 1 and work_units >= threshold

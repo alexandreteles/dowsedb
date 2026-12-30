@@ -1,4 +1,10 @@
-"""Tantivy-backed full-text (BM25) index synchronized with SQLite documents."""
+"""Tantivy full-text (BM25) index synchronized with SQLite documents.
+
+This module implements `TantivyStore`, which serializes Tantivy writers per
+directory, buffers small committed writes until flush or read, streams bulk
+batches into one writer, and builds ephemeral in-memory snapshots for
+uncommitted transactions and outdated read-only connections.
+"""
 
 from __future__ import annotations
 
@@ -8,13 +14,14 @@ import threading
 import uuid
 import weakref
 from contextlib import contextmanager, nullcontext, suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..vector.parallel import available_cores
 from . import analyzers
 from . import sqlite as sqlite_store
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
     from pathlib import Path
 
     import tantivy
@@ -121,11 +128,17 @@ def _populate_from_sqlite(
 
 
 class TantivyStore:
-    """Manages a local or in-memory Tantivy index synchronized with SQLite ``documents``.
+    """Local or in-memory Tantivy index synchronized with SQLite `documents`.
 
-    Small document updates are buffered in Python after SQLite commits and flushed
-    lazily on the next lexical read, explicit ``flush()``, ``close()``, or once the
-    buffer reaches ``_PENDING_FLUSH_DOCS``. Reader reloads are also deferred until read.
+    Small document updates are buffered after SQLite commits and flushed lazily
+    on the next lexical read, `flush()`, `close()`, or once the buffer reaches
+    4,096 pending documents. Reader reloads are also deferred until read.
+
+    Attributes:
+        config (LexicalConfig): Active lexical analyzer configuration.
+        custom_tokenizer (Any): Custom `tantivy.TextAnalyzer` or Python
+            callable when `config.mode == "custom"`.
+        schema (tantivy.Schema): Tantivy schema built from `config`.
     """
 
     def __init__(
@@ -133,12 +146,32 @@ class TantivyStore:
         directory: Path | None,
         *,
         config: analyzers.LexicalConfig | None = None,
-        custom_tokenizer=None,
+        custom_tokenizer: Any = None,
         readonly: bool = False,
         warm_writer: bool = False,
         threads: int | None = None,
         index_id: str = "",
-    ):
+    ) -> None:
+        """Initialize a Tantivy store for a sidecar directory or memory.
+
+        Args:
+            directory (Path | None): Sidecar `tantivy/` directory, or `None`
+                for an in-memory index.
+            config (LexicalConfig | None): Lexical configuration (defaults to
+                multilingual).
+            custom_tokenizer (Any): Custom analyzer or Python callable when
+                `config.mode == "custom"`.
+            readonly (bool): Prevent disk mutations and fall back to memory
+                when the on-disk sidecar is missing or stale.
+            warm_writer (bool): Keep a reusable `IndexWriter` open across
+                commits.
+            threads (int | None): Positive Tantivy indexing thread override.
+            index_id (str): Database `index_id` stored in `dowse_meta`.
+
+        Raises:
+            ValueError: If `threads` is a `bool` or less than 1, or if a
+                required custom `tantivy.TextAnalyzer` is missing.
+        """
         if threads is not None and (isinstance(threads, bool) or threads < 1):
             raise ValueError("lexical_threads must be a positive integer")
         self.config = config or analyzers.LexicalConfig()
@@ -358,8 +391,8 @@ class TantivyStore:
 
     def stage_batch(
         self,
-        conn,
-        decode_payload,
+        conn: Any,
+        decode_payload: Callable[[Any], Any],
         existing_ids: list[str],
         text_batch: list[tuple[str, str, str | None]],
         prev_version: int,
@@ -367,7 +400,22 @@ class TantivyStore:
         *,
         auto_flush: bool = True,
     ) -> None:
-        """Buffer a committed SQLite document batch for deferred Tantivy commit."""
+        """Buffer a committed SQLite document batch for deferred Tantivy commit.
+
+        Marks the store for a full rebuild if a version gap is detected.
+
+        Args:
+            conn (Any): Active SQLite or `libsql` connection.
+            decode_payload (Callable[[Any], Any]): JSON payload decoder.
+            existing_ids (list[str]): Previously indexed IDs to delete before
+                re-adding.
+            text_batch (list[tuple[str, str, str | None]]): `(doc_id, text,
+                doc_lang)` tuples written in the SQLite batch.
+            prev_version (int): Expected `lexical_version` before the batch.
+            new_version (int): Resulting `lexical_version` after the batch.
+            auto_flush (bool): Flush immediately when the buffer reaches the
+                4,096-document threshold.
+        """
         if not text_batch:
             return
         if self._pending_needs_rebuild or (
@@ -397,8 +445,20 @@ class TantivyStore:
         if auto_flush and len(self._pending_docs) >= _PENDING_FLUSH_DOCS:
             self.flush(conn, decode_payload)
 
-    def flush(self, conn, decode_payload, *, sync_if_behind: bool = False) -> None:
-        """Commit any buffered Tantivy writes in a single segment commit (without reloading)."""
+    def flush(
+        self, conn: Any, decode_payload: Callable[[Any], Any], *, sync_if_behind: bool = False
+    ) -> None:
+        """Commit buffered Tantivy writes in one segment commit.
+
+        Rebuilds from SQLite when buffered deltas do not align with the
+        on-disk sidecar version or when `sync_if_behind=True` detects drift.
+
+        Args:
+            conn (Any): Active SQLite or `libsql` connection.
+            decode_payload (Callable[[Any], Any]): JSON payload decoder.
+            sync_if_behind (bool): Rebuild when the sidecar lags behind SQLite
+                even if no pending Python buffer exists.
+        """
         if self._readonly or self._flushing:
             return
         if not self._pending_docs and not self._pending_needs_rebuild and not sync_if_behind:
@@ -472,8 +532,20 @@ class TantivyStore:
                 self._flushing = False
 
     @contextmanager
-    def bulk_session(self, conn, decode_payload):
-        """Stream multiple committed SQLite batches into one parallel Tantivy writer and single commit."""
+    def bulk_session(
+        self, conn: Any, decode_payload: Callable[[Any], Any]
+    ) -> Iterator[Callable[[list[str], list[tuple[str, str, str | None]], int, int], None]]:
+        """Stream multiple committed SQLite batches into one parallel Tantivy commit.
+
+        Args:
+            conn (Any): Active SQLite or `libsql` connection.
+            decode_payload (Callable[[Any], Any]): JSON payload decoder.
+
+        Yields:
+            Callable[[list[str], list[tuple[str, str, str | None]], int, int], None]:
+                Callback accepting `(existing_ids, text_batch, prev_version,
+                new_version)` for each committed batch.
+        """
         writer, target_version, needs_rebuild, lock_held = None, None, False, False
         db_id = sqlite_store.index_id(conn)
 
@@ -535,8 +607,21 @@ class TantivyStore:
             if lock_held and self._lock is not None:
                 self._lock.release()
 
-    def commit_batches(self, conn, decode_payload, updates) -> None:
-        """Commit queued ``Index.batch()`` lexical updates in one Tantivy commit."""
+    def commit_batches(
+        self,
+        conn: Any,
+        decode_payload: Callable[[Any], Any],
+        updates: Sequence[tuple[list[str], list[tuple[str, str, str | None]], int, int]],
+    ) -> None:
+        """Commit queued `Index.batch()` lexical updates in one Tantivy commit.
+
+        Args:
+            conn (Any): Active SQLite or `libsql` connection.
+            decode_payload (Callable[[Any], Any]): JSON payload decoder.
+            updates (Sequence[tuple[list[str], list[tuple[str, str, str | None]], int, int]]):
+                Ordered `(existing_ids, text_batch, prev_version, new_version)`
+                entries queued inside `Index.batch()`.
+        """
         if self._readonly or not updates:
             return
         total_docs = sum(len(text_batch) for _, text_batch, _, _ in updates)
@@ -558,8 +643,21 @@ class TantivyStore:
         self.flush(conn, decode_payload)
 
     @contextmanager
-    def warm_writer_session(self, conn, decode_payload):
-        """Keep a reusable ``IndexWriter`` alive across commits for interleaved write/read loops."""
+    def warm_writer_session(
+        self, conn: Any, decode_payload: Callable[[Any], Any]
+    ) -> Iterator[None]:
+        """Keep a reusable Tantivy `IndexWriter` open across commits.
+
+        Args:
+            conn (Any): Active SQLite or `libsql` connection.
+            decode_payload (Callable[[Any], Any]): JSON payload decoder.
+
+        Yields:
+            None: Control while the warm writer session is active.
+
+        Raises:
+            PermissionError: If this store was opened with `readonly=True`.
+        """
         if self._readonly:
             raise PermissionError("Cannot acquire a writer on a read-only index")
         self._warm_writer_depth += 1
@@ -579,8 +677,12 @@ class TantivyStore:
                             self._release_writer()
 
     @contextmanager
-    def uncommitted_read_scope(self):
-        """Scope an ephemeral in-memory lexical snapshot to one uncommitted read call."""
+    def uncommitted_read_scope(self) -> Iterator[None]:
+        """Scope an ephemeral in-memory lexical snapshot to one uncommitted read.
+
+        Yields:
+            None: Control while the uncommitted snapshot scope is active.
+        """
         self._uncommitted_read_depth += 1
         try:
             yield
@@ -670,8 +772,20 @@ class TantivyStore:
         self._mark_synced(db_version, db_id, stamp)
         return mem
 
-    def ensure_synced(self, conn, decode_payload, *, committed: bool = True) -> tantivy.Index:
-        """Guarantee Tantivy matches SQLite ``documents`` and reload reader lazily."""
+    def ensure_synced(
+        self, conn: Any, decode_payload: Callable[[Any], Any], *, committed: bool = True
+    ) -> tantivy.Index:
+        """Ensure Tantivy matches SQLite `documents` and reload the reader lazily.
+
+        Args:
+            conn (Any): Active SQLite or `libsql` connection.
+            decode_payload (Callable[[Any], Any]): JSON payload decoder.
+            committed (bool): When `False`, return an ephemeral in-memory index
+                reflecting uncommitted SQLite writes without touching disk.
+
+        Returns:
+            tantivy.Index: Synchronized Tantivy index ready for searching.
+        """
         if self._readonly:
             return self._ensure_readonly_synced(conn, decode_payload)
         if not committed:
@@ -718,12 +832,17 @@ class TantivyStore:
             return self._index
 
     def invalidate(self) -> None:
-        """Force the next read to re-check SQLite's lexical version (e.g. after replica sync)."""
+        """Force the next read to re-check SQLite's `lexical_version`."""
         self._last_stamp = None
         self._needs_reload = True
 
-    def optimize(self, conn, decode_payload) -> None:
-        """Flush pending writes, wait for segment merges, and remove obsolete segment files."""
+    def optimize(self, conn: Any, decode_payload: Callable[[Any], Any]) -> None:
+        """Flush writes, wait for segment merges, and remove obsolete files.
+
+        Args:
+            conn (Any): Active SQLite or `libsql` connection.
+            decode_payload (Callable[[Any], Any]): JSON payload decoder.
+        """
         with self._lock or nullcontext():
             index = self.ensure_synced(conn, decode_payload)
             self._release_writer()
@@ -735,7 +854,15 @@ class TantivyStore:
                 del writer
             self._needs_reload = True
 
-    def close(self, conn=None, decode_payload=None) -> None:
+    def close(self, conn: Any = None, decode_payload: Callable[[Any], Any] | None = None) -> None:
+        """Flush pending writes (when safe) and release Tantivy resources.
+
+        Args:
+            conn (Any): Optional database connection used to flush pending
+                writes before closing.
+            decode_payload (Callable[[Any], Any] | None): Optional JSON payload
+                decoder used during flush.
+        """
         with self._lock or nullcontext():
             try:
                 if (

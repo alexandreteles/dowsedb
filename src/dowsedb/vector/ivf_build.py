@@ -1,8 +1,14 @@
-"""Spherical e-means clustering and SIMD block packing for IVF float vector sidecars."""
+"""Spherical e-means clustering and SIMD block packing for IVF vector sidecars.
+
+Trains unit-sphere centroids with Faiss's `NumpyEmeans`, assigns documents to
+clusters, sorts each cluster by descending centroid alignment for tighter
+spherical-cap pruning bounds, and writes memory-mapped `.npy` IVF files.
+"""
 
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numba import njit, prange
@@ -10,7 +16,11 @@ from numba import njit, prange
 from .packed import PACKED_ROWS
 from .parallel import available_cores, parallel_enabled
 
-IVF_MIN_DOCS = 4096
+if TYPE_CHECKING:
+    from pathlib import Path
+
+IVF_MIN_DOCS: int = 4096
+"""Minimum document count required to build an IVF sidecar index."""
 _EMEANS_EPOCHS = 3
 _MIN_TRAINING_SAMPLES = 32_768
 _SAMPLES_PER_CLUSTER = 48
@@ -18,7 +28,15 @@ _PAR_PACK_OPS = 2_000_000
 
 
 def cluster_count_for_corpus(document_count: int) -> int:
-    """Choose the IVF cluster count for *document_count*, or 0 below the IVF threshold."""
+    """Choose the IVF cluster count for `document_count`, or `0` below threshold.
+
+    Args:
+        document_count (int): Number of document vectors in the matrix.
+
+    Returns:
+        int: Cluster count in `32..4096`, or `0` when
+            `document_count < IVF_MIN_DOCS`.
+    """
     if document_count < IVF_MIN_DOCS:
         return 0
     return min(4096, max(32, min(document_count // 128, round(1.6 * math.sqrt(document_count)))))
@@ -246,8 +264,34 @@ def _drop_empty_clusters(labels, centroids, cluster_count):
     return remap[labels], np.ascontiguousarray(centroids[non_empty]), counts[non_empty]
 
 
-def build_ivf_files(rows, norms, coordinate_peaks, directory, memory_budget, prefix: str = "float"):
-    """Build and persist memmapped IVF packed files in *directory*, returning all arrays."""
+def build_ivf_files(
+    rows: np.ndarray,
+    norms: np.ndarray,
+    coordinate_peaks: np.ndarray,
+    directory: Path,
+    memory_budget: int,
+    prefix: str = "float",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build and persist memory-mapped IVF packed files in `directory`.
+
+    Writes `<prefix>-i8.npy`, `<prefix>-pos.npy`, `<prefix>-blen.npy`,
+    `<prefix>-bounds.npy`, `<prefix>-scales.npy`, `<prefix>-centroids.npy`, and
+    `<prefix>-clusters.npy`.
+
+    Args:
+        rows (numpy.ndarray): 2-D document vector matrix of shape `(N, dim)`.
+        norms (numpy.ndarray): 1-D positive `float64` L2 row norms.
+        coordinate_peaks (numpy.ndarray): 1-D `float64` per-dimension maximum
+            absolute unit-vector coordinates.
+        directory (Path): Destination sidecar directory.
+        memory_budget (int): Workspace memory budget in bytes for chunked
+            cluster assignment.
+        prefix (str): Filename prefix (`"int16"` or `"float"`).
+
+    Returns:
+        tuple[numpy.ndarray, ...]: `(packed_blocks, scales, block_positions,
+            block_lengths, centroids, cluster_block_offsets, block_bounds)`.
+    """
     document_count, dimension_count = rows.shape
     cluster_count = cluster_count_for_corpus(document_count)
     rng = np.random.default_rng(0)

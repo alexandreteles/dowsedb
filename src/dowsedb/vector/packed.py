@@ -1,9 +1,9 @@
 """64-lane SIMD kernels for transposed int8-packed float blocks.
 
-Each block has shape ``(dim, 64)`` so coordinate ``dim`` of 64 consecutive
-documents sits contiguously in memory and vectorizes cleanly across SIMD lanes.
-Inner block helpers are marked ``inline="always"`` so LLVM inlines them into
-cached outer callers without losing vectorization across Numba cache boundaries.
+Each block has shape `(dim, 64)` so coordinate `dim` of 64 consecutive
+documents sits contiguously in memory and vectorizes across SIMD lanes. Inner
+block helpers use `inline="always"` so LLVM inlines them into cached outer
+callers without losing vectorization across Numba cache boundaries.
 """
 
 from __future__ import annotations
@@ -13,7 +13,8 @@ from numba import njit, prange
 
 from .parallel import parallel_enabled
 
-PACKED_ROWS = 64
+PACKED_ROWS: int = 64
+"""Number of vector lanes packed into one transposed SIMD block."""
 
 _PAR_PACKED_BLOCKS = 256
 _PAR_SELECTED_BLOCKS = 128
@@ -21,8 +22,22 @@ _PAR_BATCH_BLOCKS = 64
 
 
 @njit(inline="always", fastmath={"contract"})
-def score_packed_block(packed_blocks, block_index, scaled_query, lane_scores):
-    """Compute approximate dot products for all 64 lanes of one packed block."""
+def score_packed_block(
+    packed_blocks: np.ndarray,
+    block_index: int,
+    scaled_query: np.ndarray,
+    lane_scores: np.ndarray,
+) -> None:
+    """Compute approximate dot products for all 64 lanes of one packed block.
+
+    Args:
+        packed_blocks (numpy.ndarray): 3-D `int8` array of shape
+            `(B, dim, 64)`.
+        block_index (int): Index of the block to score.
+        scaled_query (numpy.ndarray): 1-D `float32` scale-weighted query vector.
+        lane_scores (numpy.ndarray): Pre-allocated `float32` output buffer of
+            length 64.
+    """
     dimension_count = len(scaled_query)
     unrolled_end = dimension_count // 4 * 4
     for lane in range(PACKED_ROWS):
@@ -50,8 +65,16 @@ def score_packed_block(packed_blocks, block_index, scaled_query, lane_scores):
 
 
 @njit(inline="always", fastmath={"contract"})
-def max_lane_score(lane_scores):
-    """Return the maximum float32 score across all 64 lanes."""
+def max_lane_score(lane_scores: np.ndarray) -> np.float32:
+    """Return the maximum `float32` score across all 64 lanes.
+
+    Args:
+        lane_scores (numpy.ndarray): 1-D `float32` lane score buffer of length
+            64.
+
+    Returns:
+        numpy.float32: Largest value in `lane_scores`.
+    """
     best_score = lane_scores[0]
     for lane in range(1, PACKED_ROWS):
         if lane_scores[lane] > best_score:
@@ -75,8 +98,16 @@ def _packed_scores_parallel(packed_blocks, scaled_query):
     return scores.ravel()
 
 
-def packed_scores(packed_blocks, scaled_query):
-    """Score every block in a flat packed matrix against *scaled_query*."""
+def packed_scores(packed_blocks: np.ndarray, scaled_query: np.ndarray) -> np.ndarray:
+    """Score every block in a flat packed matrix against `scaled_query`.
+
+    Args:
+        packed_blocks (numpy.ndarray): 3-D `int8` array of shape `(B, dim, 64)`.
+        scaled_query (numpy.ndarray): 1-D `float32` scale-weighted query vector.
+
+    Returns:
+        numpy.ndarray: Flattened 1-D `float32` score array of length `B * 64`.
+    """
     if parallel_enabled(len(packed_blocks), _PAR_PACKED_BLOCKS):
         return _packed_scores_parallel(packed_blocks, scaled_query)
     return _packed_scores_serial(packed_blocks, scaled_query)
@@ -111,9 +142,26 @@ def _hit_blocks_parallel(packed_blocks, block_keep_mask, scaled_query, score_cut
 
 
 def packed_hit_blocks(
-    packed_blocks, block_keep_mask, scaled_query, score_cutoff, active_blocks: int
-):
-    """Mark blocks whose maximum lane score meets *score_cutoff*."""
+    packed_blocks: np.ndarray,
+    block_keep_mask: np.ndarray,
+    scaled_query: np.ndarray,
+    score_cutoff: np.float32,
+    active_blocks: int,
+) -> np.ndarray:
+    """Mark active blocks whose maximum lane score meets `score_cutoff`.
+
+    Args:
+        packed_blocks (numpy.ndarray): 3-D `int8` array of shape `(B, dim, 64)`.
+        block_keep_mask (numpy.ndarray): 1-D `uint8` mask of candidate blocks.
+        scaled_query (numpy.ndarray): 1-D `float32` scale-weighted query vector.
+        score_cutoff (numpy.float32): Conservative lower-bound score cutoff.
+        active_blocks (int): Count of non-zero entries in `block_keep_mask`,
+            used to gate parallel execution.
+
+    Returns:
+        numpy.ndarray: 1-D `uint8` mask with `1` for blocks that pass
+            `score_cutoff`.
+    """
     if parallel_enabled(active_blocks, _PAR_PACKED_BLOCKS):
         return _hit_blocks_parallel(packed_blocks, block_keep_mask, scaled_query, score_cutoff)
     return _hit_blocks_serial(packed_blocks, block_keep_mask, scaled_query, score_cutoff)
@@ -131,8 +179,25 @@ def _finalize_selected_block(lane_scores, valid_lanes):
 
 
 @njit(cache=True, fastmath={"contract"})
-def score_selected_blocks_serial(packed_blocks, block_lengths, selected_blocks, scaled_query):
-    """Score an ordered list of block indices and compute each block's valid maximum."""
+def score_selected_blocks_serial(
+    packed_blocks: np.ndarray,
+    block_lengths: np.ndarray,
+    selected_blocks: np.ndarray,
+    scaled_query: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Score an ordered list of block indices serially and track valid maxima.
+
+    Args:
+        packed_blocks (numpy.ndarray): 3-D `int8` array of shape `(B, dim, 64)`.
+        block_lengths (numpy.ndarray): 1-D `uint8` valid lane counts per block.
+        selected_blocks (numpy.ndarray): 1-D integer block indices to score.
+        scaled_query (numpy.ndarray): 1-D `float32` scale-weighted query vector.
+
+    Returns:
+        tuple[numpy.ndarray, numpy.ndarray]: `(scores, block_maxima)` where
+            `scores` has shape `(len(selected_blocks), 64)` (`-inf` on padded
+            lanes) and `block_maxima` has shape `(len(selected_blocks),)`.
+    """
     selected_count = len(selected_blocks)
     scores = np.empty((selected_count, PACKED_ROWS), dtype=np.float32)
     block_maxima = np.full(selected_count, np.float32(-np.inf), dtype=np.float32)
@@ -159,8 +224,24 @@ def _score_selected_blocks_parallel(packed_blocks, block_lengths, selected_block
     return scores, block_maxima
 
 
-def score_selected_blocks(packed_blocks, block_lengths, selected_blocks, scaled_query):
-    """Score *selected_blocks* in parallel when large enough, otherwise serially."""
+def score_selected_blocks(
+    packed_blocks: np.ndarray,
+    block_lengths: np.ndarray,
+    selected_blocks: np.ndarray,
+    scaled_query: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Score `selected_blocks` in parallel when large enough, otherwise serially.
+
+    Args:
+        packed_blocks (numpy.ndarray): 3-D `int8` array of shape `(B, dim, 64)`.
+        block_lengths (numpy.ndarray): 1-D `uint8` valid lane counts per block.
+        selected_blocks (numpy.ndarray): 1-D integer block indices to score.
+        scaled_query (numpy.ndarray): 1-D `float32` scale-weighted query vector.
+
+    Returns:
+        tuple[numpy.ndarray, numpy.ndarray]: `(scores, block_maxima)` arrays
+            with dtype `float32`.
+    """
     if parallel_enabled(len(selected_blocks), _PAR_SELECTED_BLOCKS):
         return _score_selected_blocks_parallel(
             packed_blocks, block_lengths, selected_blocks, scaled_query
@@ -170,9 +251,27 @@ def score_selected_blocks(packed_blocks, block_lengths, selected_blocks, scaled_
 
 @njit(cache=True, fastmath={"contract"})
 def collect_hit_candidates(
-    packed_blocks, block_positions, block_lengths, hit_mask, scaled_query, score_cutoff
-):
-    """Re-score only the marked hit blocks and return sorted candidate row positions."""
+    packed_blocks: np.ndarray,
+    block_positions: np.ndarray,
+    block_lengths: np.ndarray,
+    hit_mask: np.ndarray,
+    scaled_query: np.ndarray,
+    score_cutoff: np.float32,
+) -> np.ndarray:
+    """Re-score marked hit blocks and return sorted candidate row positions.
+
+    Args:
+        packed_blocks (numpy.ndarray): 3-D `int8` array of shape `(B, dim, 64)`.
+        block_positions (numpy.ndarray): 2-D `int32` original row positions of
+            shape `(B, 64)`.
+        block_lengths (numpy.ndarray): 1-D `uint8` valid lane counts per block.
+        hit_mask (numpy.ndarray): 1-D `uint8` mask of candidate hit blocks.
+        scaled_query (numpy.ndarray): 1-D `float32` scale-weighted query vector.
+        score_cutoff (numpy.float32): Conservative lower-bound score cutoff.
+
+    Returns:
+        numpy.ndarray: Sorted 1-D `int32` candidate row positions.
+    """
     lane_scores = np.empty(PACKED_ROWS, dtype=np.float32)
     candidates = np.empty(128, dtype=np.int32)
     candidate_count = 0
@@ -365,8 +464,24 @@ def _batch_hit_blocks_parallel(packed_blocks, block_keep_mask, scaled_queries, s
     return block_hit_mask
 
 
-def packed_batch_hit_blocks(packed_blocks, block_keep_mask, scaled_queries, score_cutoffs):
-    """Stream each packed block once across a tile of queries and mark hit blocks."""
+def packed_batch_hit_blocks(
+    packed_blocks: np.ndarray,
+    block_keep_mask: np.ndarray,
+    scaled_queries: np.ndarray,
+    score_cutoffs: np.ndarray,
+) -> np.ndarray:
+    """Stream each packed block once across a tile of queries and mark hit blocks.
+
+    Args:
+        packed_blocks (numpy.ndarray): 3-D `int8` array of shape `(B, dim, 64)`.
+        block_keep_mask (numpy.ndarray): 2-D `uint8` mask of shape `(B, Q)`.
+        scaled_queries (numpy.ndarray): 2-D `float32` scale-weighted queries of
+            shape `(Q, dim)`.
+        score_cutoffs (numpy.ndarray): 1-D `float32` score cutoffs of length `Q`.
+
+    Returns:
+        numpy.ndarray: 2-D `uint8` hit mask of shape `(B, Q)`.
+    """
     if parallel_enabled(len(packed_blocks), _PAR_BATCH_BLOCKS):
         return _batch_hit_blocks_parallel(
             packed_blocks, block_keep_mask, scaled_queries, score_cutoffs

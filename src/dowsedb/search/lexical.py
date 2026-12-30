@@ -1,10 +1,16 @@
-"""Lexical Tantivy/BM25 ranking, snippets, highlighting, RRF fusion, and result materialization."""
+"""Lexical Tantivy/BM25 ranking, snippets, highlighting, RRF fusion, and result materialization.
+
+This module turns user queries into safe Tantivy queries across multilingual
+scripts, runs BM25 ranking, generates UTF-8 byte-offset snippets and
+highlights, combines ranked lists with Reciprocal Rank Fusion (RRF), and
+hydrates `SearchResult` objects from SQLite.
+"""
 
 from __future__ import annotations
 
 import re
 import unicodedata
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..models import SearchResult
 from ..storage import analyzers
@@ -12,6 +18,7 @@ from ..storage.sqlite import chunks
 
 if TYPE_CHECKING:
     import sqlite3
+    from collections.abc import Callable, Sequence
 
 # Allowlist, not a blocklist: keep only word characters so arbitrary user
 # text never triggers query parser syntax errors.
@@ -31,7 +38,18 @@ __all__ = [
 
 
 def normalize_fuzzy(fuzzy: bool | int) -> int:
-    """Validate *fuzzy* into a Tantivy Levenshtein edit distance in ``0..2``."""
+    """Validate `fuzzy` into a Tantivy Levenshtein edit distance in `0..2`.
+
+    Args:
+        fuzzy (bool | int): `False`/`0` for exact terms, `True`/`1` for edit
+            distance 1, or `2` for edit distance 2.
+
+    Returns:
+        int: Normalized edit distance (`0`, `1`, or `2`).
+
+    Raises:
+        ValueError: If `fuzzy` is not a `bool` or an `int` in `0..2`.
+    """
     if isinstance(fuzzy, bool):
         return 1 if fuzzy else 0
     if isinstance(fuzzy, int) and 0 <= fuzzy <= 2:
@@ -40,7 +58,15 @@ def normalize_fuzzy(fuzzy: bool | int) -> int:
 
 
 def terms(text: str) -> list[str]:
-    """Extract normalized search tokens from *text* across multilingual scripts."""
+    """Extract normalized search tokens from `text` across multilingual scripts.
+
+    Args:
+        text (str): Input query or text string.
+
+    Returns:
+        list[str]: Lowercased word tokens, spaceless script runs, and Indic
+            word tokens in extraction order.
+    """
     word_terms, spaceless_runs, indic_words = analyzers.split_query_segments(text)
     extracted = [term.replace("İ", "i").lower() for term in word_terms]
     extracted.extend(spaceless_runs)
@@ -49,12 +75,27 @@ def terms(text: str) -> list[str]:
 
 
 def quote_term(term: str) -> str:
-    """Turn *term* into a Tantivy double-quoted string literal."""
+    """Turn `term` into a Tantivy double-quoted string literal.
+
+    Args:
+        term (str): Raw token text.
+
+    Returns:
+        str: Escaped and double-quoted Tantivy query term.
+    """
     return '"' + term.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def as_or_query(text: str) -> str:
-    """Turn arbitrary free-form text into a safe Tantivy OR query expression."""
+    """Turn free-form text into a safe Tantivy `OR` query expression.
+
+    Args:
+        text (str): Arbitrary user query text.
+
+    Returns:
+        str: Space-separated `OR` expression of quoted terms, or `""` when no
+            searchable tokens exist.
+    """
     extracted = terms(text)
     if not extracted:
         return ""
@@ -277,8 +318,8 @@ def _slice_utf8_window(
 
 def lexical_rank(
     conn: sqlite3.Connection,
-    lexical_store,
-    decode_payload,
+    lexical_store: Any,
+    decode_payload: Callable[[Any], Any],
     query: str,
     limit: int,
     raw: bool = False,
@@ -287,7 +328,36 @@ def lexical_rank(
     prefix: bool = False,
     language: str | None = None,
     committed: bool = True,
-):
+) -> list[tuple[str, dict[str, float]]]:
+    """Rank matching documents with Tantivy BM25.
+
+    Orders hits by descending BM25 score and breaks ties by ascending external
+    document ID.
+
+    Args:
+        conn (sqlite3.Connection): Active SQLite or `libsql` connection.
+        lexical_store (Any): `TantivyStore` managing the full-text index.
+        decode_payload (Callable[[Any], Any]): JSON decoder for stored payloads.
+        query (str): Query text or raw Tantivy query syntax when `raw=True`.
+        limit (int): Maximum number of hits to return. Values `<= 0` return an
+            empty list after option validation.
+        raw (bool): Interpret `query` directly with Tantivy's query parser.
+        fuzzy (bool | int): Levenshtein edit distance (`False`/`0`, `True`/`1`,
+            or `2`).
+        prefix (bool): Enable prefix matching on word fields.
+        language (str | None): Optional query language hint when per-document
+            stemming is configured.
+        committed (bool): When `False`, read from an ephemeral in-memory
+            snapshot so uncommitted SQLite changes are visible.
+
+    Returns:
+        list[tuple[str, dict[str, float]]]: Ranked `(doc_id, {"score": bm25})`
+            tuples.
+
+    Raises:
+        ValueError: If `fuzzy`, `prefix`, `language`, or raw Tantivy syntax is
+            invalid.
+    """
     # Validate options even when limit <= 0 so invalid values fail consistently.
     normalize_fuzzy(fuzzy)
     if not isinstance(prefix, bool):
@@ -312,8 +382,8 @@ def lexical_rank(
 
 def snippet(
     conn: sqlite3.Connection,
-    lexical_store,
-    decode_payload,
+    lexical_store: Any,
+    decode_payload: Callable[[Any], Any],
     query: str,
     pre: str = "<b>",
     post: str = "</b>",
@@ -324,7 +394,31 @@ def snippet(
     language: str | None = None,
     committed: bool = True,
 ) -> list[SearchResult]:
-    """Short fragments of matching documents with match markup, via Tantivy's ``SnippetGenerator``."""
+    """Return short fragments of matching documents with match markup.
+
+    Uses Tantivy's `SnippetGenerator` (or UTF-8 byte windows for callable
+    custom tokenizers) and preserves UTF-8 byte offsets.
+
+    Args:
+        conn (sqlite3.Connection): Active SQLite or `libsql` connection.
+        lexical_store (Any): `TantivyStore` managing the full-text index.
+        decode_payload (Callable[[Any], Any]): JSON decoder for stored payloads.
+        query (str): Lexical query text.
+        pre (str): Markup prefix inserted before each matched span.
+        post (str): Markup suffix inserted after each matched span.
+        ellipsis (str): Marker added when a fragment is trimmed.
+        max_tokens (int): Approximate token budget per snippet (`1..64`).
+        limit (int): Maximum number of matching documents to return.
+        language (str | None): Optional query language hint.
+        committed (bool): When `False`, read from an uncommitted snapshot.
+
+    Returns:
+        list[SearchResult]: Ranked hits with `id`, `snippet`, and `document`
+            fields.
+
+    Raises:
+        ValueError: If `language` is not a supported stemmer language.
+    """
     import tantivy
 
     from ..storage import sqlite as sqlite_store
@@ -405,8 +499,8 @@ def snippet(
 
 def highlight(
     conn: sqlite3.Connection,
-    lexical_store,
-    decode_payload,
+    lexical_store: Any,
+    decode_payload: Callable[[Any], Any],
     query: str,
     pre: str = "<b>",
     post: str = "</b>",
@@ -415,7 +509,28 @@ def highlight(
     language: str | None = None,
     committed: bool = True,
 ) -> list[SearchResult]:
-    """Full document text with match markup."""
+    """Return full document text with lexical match markup.
+
+    Preserves UTF-8 byte offsets across all matched spans.
+
+    Args:
+        conn (sqlite3.Connection): Active SQLite or `libsql` connection.
+        lexical_store (Any): `TantivyStore` managing the full-text index.
+        decode_payload (Callable[[Any], Any]): JSON decoder for stored payloads.
+        query (str): Lexical query text.
+        pre (str): Markup prefix inserted before each matched span.
+        post (str): Markup suffix inserted after each matched span.
+        limit (int): Maximum number of matching documents to return.
+        language (str | None): Optional query language hint.
+        committed (bool): When `False`, read from an uncommitted snapshot.
+
+    Returns:
+        list[SearchResult]: Ranked hits with `id`, `highlight`, and `document`
+            fields.
+
+    Raises:
+        ValueError: If `language` is not a supported stemmer language.
+    """
     import tantivy
 
     from ..storage import sqlite as sqlite_store
@@ -480,7 +595,32 @@ def highlight(
     return results
 
 
-def reciprocal_rank_fusion(lexical, semantic, rrf_k: int):
+def reciprocal_rank_fusion(
+    lexical: Sequence[tuple[str, dict[str, Any]]],
+    semantic: Sequence[tuple[str, dict[str, Any]]],
+    rrf_k: int,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Combine lexical and semantic ranked lists with Reciprocal Rank Fusion.
+
+    Computes `sum(1.0 / (rrf_k + rank))` for each document ID, sorts by
+    descending `rrf_score`, breaks ties by ascending document ID, and keeps
+    stage score and rank fields.
+
+    Args:
+        lexical (Sequence[tuple[str, dict[str, Any]]]): Ordered lexical
+            `(doc_id, fields)` pairs.
+        semantic (Sequence[tuple[str, dict[str, Any]]]): Ordered semantic
+            `(doc_id, fields)` pairs.
+        rrf_k (int): Positive RRF smoothing constant.
+
+    Returns:
+        list[tuple[str, dict[str, Any]]]: Fused `(doc_id, fields)` pairs
+            containing `rrf_score`, `lexical_rank`, `semantic_rank`, and all
+            preserved stage fields.
+
+    Raises:
+        ValueError: If `rrf_k < 1`.
+    """
     if rrf_k < 1:
         raise ValueError("rrf_k must be positive")
     lexical_ranks = {doc_id: rank for rank, (doc_id, _) in enumerate(lexical, start=1)}
@@ -512,12 +652,29 @@ def reciprocal_rank_fusion(lexical, semantic, rrf_k: int):
 
 def materialize_results(
     conn: sqlite3.Connection,
-    decode_payload,
-    ranked,
+    decode_payload: Callable[[Any], Any],
+    ranked: Sequence[tuple[str, dict[str, Any]]],
     limit: int,
     *,
     include_documents: bool = True,
 ) -> list[SearchResult]:
+    """Convert ranked `(doc_id, fields)` tuples into `SearchResult` objects.
+
+    Args:
+        conn (sqlite3.Connection): Active SQLite or `libsql` connection.
+        decode_payload (Callable[[Any], Any]): JSON decoder for stored payloads.
+        ranked (Sequence[tuple[str, dict[str, Any]]]): Ranked `(doc_id, fields)`
+            entries.
+        limit (int): Non-negative maximum number of hits to keep.
+        include_documents (bool): Fetch and decode `documents.payload` when
+            `True`.
+
+    Returns:
+        list[SearchResult]: Materialized search hits in ranked order.
+
+    Raises:
+        ValueError: If `limit < 0`.
+    """
     if limit < 0:
         raise ValueError("limit must be non-negative")
     hits = ranked[:limit]

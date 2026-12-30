@@ -1,11 +1,20 @@
-"""Exact binary Hamming distance kernels over 64-bit padded bit-vectors."""
+"""Exact binary Hamming distance kernels over 64-bit padded bit-vectors.
+
+Uses SWAR 64-bit popcount and bounded max-heaps to find exact smallest
+Hamming distances with deterministic tie-breaking by ascending row position.
+"""
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numba import njit, prange
 
 from .parallel import parallel_enabled
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _PAR_HAMMING_ROWS = 32_768
 
@@ -177,8 +186,26 @@ def _hamming_batch_parallel(rows, queries, limit):
     return out_positions, out_distances
 
 
-def hamming_topk(rows, query, limit, select_winners):
-    """Return exact top-*limit* row positions and Hamming distances."""
+def hamming_topk(
+    rows: np.ndarray,
+    query: np.ndarray,
+    limit: int,
+    select_winners: Callable[[np.ndarray, int], np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return exact top-`limit` row positions and smallest Hamming distances.
+
+    Args:
+        rows (numpy.ndarray): 2-D `uint64` array of shape `(N, words)`.
+        query (numpy.ndarray): 1-D `uint64` array of shape `(words,)`.
+        limit (int): Maximum number of hits to return.
+        select_winners (Callable[[numpy.ndarray, int], numpy.ndarray]):
+            Top-`k` selector used for large parallel `limit > 256` scans.
+
+    Returns:
+        tuple[numpy.ndarray, numpy.ndarray]: `(positions, distances)` with
+            dtypes `intp` and `int32`, ordered by ascending distance and
+            ascending position.
+    """
     row_count = len(rows)
     if limit <= 0 or row_count == 0:
         return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.int32)
@@ -191,8 +218,25 @@ def hamming_topk(rows, query, limit, select_winners):
     return _hamming_topk_serial(rows, query, limit)
 
 
-def hamming_batch(rows, queries, limit, select_winners):
-    """Return exact top-*limit* Hamming results for a batch of binary queries."""
+def hamming_batch(
+    rows: np.ndarray,
+    queries: np.ndarray,
+    limit: int,
+    select_winners: Callable[[np.ndarray, int], np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return exact top-`limit` Hamming hits for a batch of binary queries.
+
+    Args:
+        rows (numpy.ndarray): 2-D `uint64` document matrix of shape `(N, words)`.
+        queries (numpy.ndarray): 2-D `uint64` query matrix of shape `(Q, words)`.
+        limit (int): Maximum number of hits per query.
+        select_winners (Callable[[numpy.ndarray, int], numpy.ndarray]):
+            Top-`k` selector forwarded to `hamming_topk` when `Q == 1`.
+
+    Returns:
+        tuple[numpy.ndarray, numpy.ndarray]: `(positions, distances)` arrays
+            with shape `(Q, min(limit, N))` and dtypes `intp` and `int32`.
+    """
     query_count = len(queries)
     if limit <= 0 or len(rows) == 0 or query_count == 0:
         return np.empty((query_count, 0), dtype=np.intp), np.empty((query_count, 0), dtype=np.int32)
@@ -213,8 +257,17 @@ def hamming_batch(rows, queries, limit, select_winners):
 
 
 @njit(cache=True)
-def hamming_selected(rows, query, positions):
-    """Compute Hamming distances for a selected set of row positions."""
+def hamming_selected(rows: np.ndarray, query: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    """Compute Hamming distances for a selected subset of row positions.
+
+    Args:
+        rows (numpy.ndarray): 2-D `uint64` document matrix of shape `(N, words)`.
+        query (numpy.ndarray): 1-D `uint64` query vector of shape `(words,)`.
+        positions (numpy.ndarray): 1-D integer array of row indices to score.
+
+    Returns:
+        numpy.ndarray: 1-D `int32` Hamming distances aligned with `positions`.
+    """
     count = len(positions)
     distances = np.empty(count, dtype=np.int32)
     for index in range(count):

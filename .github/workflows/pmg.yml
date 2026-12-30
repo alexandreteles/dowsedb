@@ -7,6 +7,10 @@ on:
         description: Release version. Empty for PR builds.
         default: ""
         type: string
+      docs_only:
+        description: Prepare only the guarded docs target for non-releasing pushes to main.
+        default: false
+        type: boolean
     outputs:
       targets:
         description: JSON list of test targets. Each target has a guarded wheelhouse.
@@ -28,6 +32,8 @@ jobs:
       # only, so every target's wheels are downloaded here for its platform.
       - id: targets
         shell: bash
+        env:
+          DOCS_ONLY: ${{ inputs.docs_only }}
         run: |
           targets='[
             {"id": "linux-py3.11", "os": "ubuntu-24.04", "python": "3.11", "extras": "eval,test", "platform": "linux"},
@@ -42,8 +48,15 @@ jobs:
           ]'
           # The build target holds the build backend and tools for build.yml.
           build='{"id": "build", "os": "ubuntu-24.04", "python": "3.15", "extras": "", "platform": "linux"}'
-          echo "targets=$(jq -c . <<<"$targets")" >> "$GITHUB_OUTPUT"
-          echo "gate=$(jq -c --argjson build "$build" '. + [$build]' <<<"$targets")" >> "$GITHUB_OUTPUT"
+          # The docs target holds runtime and pdoc3 dependencies for HTML documentation builds.
+          docs='{"id": "docs", "os": "ubuntu-24.04", "python": "3.15", "extras": "docs", "platform": "linux"}'
+          if [[ "$DOCS_ONLY" == true ]]; then
+            echo "targets=[]" >> "$GITHUB_OUTPUT"
+            echo "gate=$(jq -c -n --argjson docs "$docs" '[$docs]')" >> "$GITHUB_OUTPUT"
+          else
+            echo "targets=$(jq -c . <<<"$targets")" >> "$GITHUB_OUTPUT"
+            echo "gate=$(jq -c --argjson build "$build" --argjson docs "$docs" '. + [$build, $docs]' <<<"$targets")" >> "$GITHUB_OUTPUT"
+          fi
 
   gate:
     name: Prepare guarded dependencies (${{ matrix.target.id }})

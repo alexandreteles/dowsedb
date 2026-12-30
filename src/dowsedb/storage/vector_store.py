@@ -1,4 +1,10 @@
-"""Versioned memmapped vector sidecar store with in-memory delta overlay."""
+"""Versioned memory-mapped vector sidecar store with in-memory delta overlay.
+
+This module implements `VectorStore` and `DeltaMatrix`. Committed document
+vectors are stored as versioned `.npy` and IVF generations in
+`<cache>/vectors/`. Small live upserts are served through `DeltaMatrix`
+without rebuilding the base sidecar until `optimize()` or the delta threshold.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +16,7 @@ import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -20,6 +26,7 @@ from . import sqlite as sqlite_store
 from . import vectors as vector_storage
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
 _MIN_DELTA_ROWS = 512
@@ -223,18 +230,43 @@ def _merge_hits(
 
 
 class DeltaMatrix:
-    """Combines an immutable memmapped base matrix with a small in-memory delta overlay."""
+    """Immutable memory-mapped base matrix paired with an in-memory delta overlay.
+
+    Over-fetches from the base matrix when overwritten rowids exist, merges
+    base and delta hits, and breaks score ties by ascending external document
+    ID.
+
+    Attributes:
+        base (Any): Immutable base vector matrix (memory-mapped or in-memory).
+        delta (Any): Small in-memory matrix holding recently modified vectors,
+            or `None`.
+        excluded_rowids (set[int]): Document rowids superseded by `delta` or
+            deleted from the base precision.
+    """
 
     def __init__(
         self,
-        base,
-        delta,
+        base: Any,
+        delta: Any,
         delta_doc_ids: dict[int, str],
         excluded_rowids: set[int],
         *,
         lower_is_better: bool,
-        conn,
-    ):
+        conn: Any,
+    ) -> None:
+        """Create a merged view over a base matrix and a live delta matrix.
+
+        Args:
+            base (Any): Base vector matrix.
+            delta (Any): In-memory delta matrix, or `None`.
+            delta_doc_ids (dict[int, str]): Mapping `{rowid: doc_id}` for delta
+                rows.
+            excluded_rowids (set[int]): Rowids excluded from `base`.
+            lower_is_better (bool): `True` for binary Hamming distance, `False`
+                for cosine similarity.
+            conn (Any): Active SQLite or `libsql` connection used only when
+                base and delta hits tie on score.
+        """
         self.base = base
         self.delta = delta
         self._delta_doc_ids = delta_doc_ids
@@ -248,8 +280,26 @@ class DeltaMatrix:
         self._conn = conn
 
     def search(
-        self, query_blobs: list[bytes], k: int, budget: int = 0, *, nprobe: int | None = None
-    ):
+        self,
+        query_blobs: list[bytes],
+        k: int,
+        budget: int = 0,
+        *,
+        nprobe: int | None = None,
+    ) -> list[tuple[list[int], list[float | int]]]:
+        """Search both base and delta matrices and return merged top-`k` hits.
+
+        Args:
+            query_blobs (list[bytes]): Encoded query vector BLOBs.
+            k (int): Maximum number of hits per query.
+            budget (int): Workspace memory budget in bytes.
+            nprobe (int | None): Optional IVF cluster probe count forwarded to
+                `base.search`.
+
+        Returns:
+            list[tuple[list[int], list[float | int]]]: Per-query
+                `(rowids, scores)` pairs.
+        """
         if k <= 0 or not query_blobs:
             return [([], []) for _ in query_blobs]
         base_len = len(self.base.rows)
@@ -293,7 +343,19 @@ class DeltaMatrix:
             for b_hits, d_hits in zip(base_lists, delta_lists, strict=True)
         ]
 
-    def score_rowids(self, query_blob: bytes, rowids, k: int):
+    def score_rowids(
+        self, query_blob: bytes, rowids: Sequence[int], k: int
+    ) -> tuple[list[int], list[float | int]]:
+        """Score a candidate subset of document rowids across base and delta.
+
+        Args:
+            query_blob (bytes): Encoded query vector BLOB.
+            rowids (Sequence[int]): Candidate document rowids to evaluate.
+            k (int): Maximum number of top hits to return.
+
+        Returns:
+            tuple[list[int], list[float | int]]: Ranked `(rowids, scores)` pair.
+        """
         if k <= 0 or len(rowids) == 0:
             return [], []
         base_targets = [int(r) for r in rowids if int(r) not in self.excluded_rowids]
@@ -333,9 +395,26 @@ class _CacheEntry:
 
 
 class VectorStore:
-    """Manages versioned memmapped vector sidecars (with packed int8/IVF) and delta overlays."""
+    """Versioned memory-mapped vector sidecar manager with live delta overlays.
 
-    def __init__(self, directory: Path | None, *, readonly: bool = False):
+    Stores immutable per-precision generations under `<cache>/vectors/`,
+    serves small post-build edits through `DeltaMatrix`, releases memory maps
+    before replacing files, and falls back to in-memory matrices for read-only
+    connections when sidecars are missing or stale.
+
+    Attributes:
+        ignored_changes (int): Count of non-vector SQLite row updates (such as
+            `update_metadata`) excluded from cache invalidation stamps.
+    """
+
+    def __init__(self, directory: Path | None, *, readonly: bool = False) -> None:
+        """Initialize a vector sidecar store.
+
+        Args:
+            directory (Path | None): Sidecar `vectors/` directory, or `None`
+                for in-memory-only matrices.
+            readonly (bool): Prevent writing or pruning sidecar files on disk.
+        """
         self._dir = None if directory is None else directory.resolve()
         self._readonly = readonly
         self._entries: dict[str, _CacheEntry] = {}
@@ -387,7 +466,22 @@ class VectorStore:
             _close_matrix(old.base_matrix)
         return new_entry.matrix
 
-    def get(self, conn, precision: str, dim: int):
+    def get(self, conn: Any, precision: str, dim: int) -> Any:
+        """Return an up-to-date vector matrix (or `DeltaMatrix`) for `precision`.
+
+        Reuses cached handles when the connection stamp or `vector_version` is
+        unchanged, wraps recent small writes in `DeltaMatrix`, or builds a new
+        generation on writable stores (or an in-memory matrix on read-only
+        stores).
+
+        Args:
+            conn (Any): Active SQLite or `libsql` connection.
+            precision (str): Canonical vector precision name.
+            dim (int): Expected vector component count.
+
+        Returns:
+            Any: Matrix instance implementing `search()` and `score_rowids()`.
+        """
         stamp = self._stamp(conn)
         entry = self._entries.get(precision)
         if entry is not None and entry.stamp == stamp and entry.dim == dim:
@@ -475,8 +569,16 @@ class VectorStore:
         _prune_old_generations(self._dir, precision, current_ver)
         return result
 
-    def optimize(self, conn) -> None:
-        """Compact all stored document vector precisions to the current version and prune old generations."""
+    def optimize(self, conn: Any) -> None:
+        """Compact all stored document vector precisions and prune old generations.
+
+        Args:
+            conn (Any): Writable SQLite or `libsql` connection.
+
+        Raises:
+            sqlite3.OperationalError: If this store was opened with
+                `readonly=True`.
+        """
         if self._readonly:
             raise sqlite3.OperationalError("attempt to write a readonly database")
         if self._dir is None:
@@ -513,10 +615,12 @@ class VectorStore:
             _prune_old_generations(self._dir, precision, current_ver)
 
     def clear(self) -> None:
+        """Drop all cached matrix entries and close their memory maps."""
         entries = list(self._entries.values())
         self._entries.clear()
         for entry in entries:
             _close_matrix(entry.base_matrix)
 
     def close(self) -> None:
+        """Release all cached matrices and open memory-mapped files."""
         self.clear()

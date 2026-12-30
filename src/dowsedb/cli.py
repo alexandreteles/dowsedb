@@ -1,26 +1,49 @@
-"""
-dowsedb command-line interface.
+"""Command-line interface for `dowsedb`.
 
-Thin argparse wrapper around the ``Index``/``Run`` API (see
-:mod:`dowsedb.core`) so dowsedb can be indexed, searched, and batch-searched
-without writing Python. This is what the Docker image (see ``../../Dockerfile``
-at the repo root) runs by default -- it lets a mounted SQLite index be built
-and queried from a container alone, no local install required.
+This module wraps `dowsedb.core.Index` and `dowsedb.models.Run` with
+`argparse` so you can index, compact, and search databases from the shell or
+Docker without writing Python.
 
-Every option can be set via flag or the matching ``DOWSEDB_*`` environment
-variable (flags win); the Docker image relies on the latter since ``docker
-run -e`` is the natural way to configure a container.
+Every flag has a matching `DOWSEDB_*` environment variable. Explicit CLI flags
+take priority over environment variables.
 
-Subcommands
------------
-    dowsedb index          -- index documents and/or queries into a database
-    dowsedb optimize        -- compact full-text segments and vector sidecars
-    dowsedb search          -- run one ad-hoc query, print JSON results
-    dowsedb batch-search    -- run every stored query, write a TREC run file
-    dowsedb auto             -- environment-driven pipeline: index whatever
-                                input files are present, then batch-search
-                                or run a single ad-hoc query -- the Docker
-                                image's default command
+## Subcommands
+
+- `dowsedb index`: Index document and/or query JSONL files into a database.
+- `dowsedb optimize`: Compact Tantivy full-text segments and memory-mapped
+  vector/IVF sidecars.
+- `dowsedb search <query>`: Run one ad-hoc query and print JSON results to
+  standard output.
+- `dowsedb batch-search`: Run all stored queries and write a 6-column TREC run
+  file.
+- `dowsedb auto`: Environment-driven pipeline used as the default Docker
+  command in `/data`. It indexes any present input files, then runs either an
+  ad-hoc `--query` or a batch search over stored queries.
+
+## Environment variables
+
+- Database and indexing: `DOWSEDB_DB`, `DOWSEDB_CACHE_DIR`, `DOWSEDB_BACKEND`,
+  `DOWSEDB_SYNC_URL`, `DOWSEDB_AUTH_TOKEN`, `DOWSEDB_WAL`,
+  `DOWSEDB_WARM_WRITER`, `DOWSEDB_LEXICAL_THREADS`, `DOWSEDB_LANGUAGE`,
+  `DOWSEDB_LANGUAGES`, `DOWSEDB_MODEL`, `DOWSEDB_ID_FIELD`,
+  `DOWSEDB_DOC_ID_FIELD`, `DOWSEDB_QUERY_ID_FIELD`, `DOWSEDB_TEXT_FIELD`,
+  `DOWSEDB_LANG_FIELD`, `DOWSEDB_EMBEDDING_FIELD`, `DOWSEDB_STORE_INT16`,
+  `DOWSEDB_STORE_FULL`, `DOWSEDB_STORE_INT8`, `DOWSEDB_STORE_INT4`,
+  `DOWSEDB_DOCUMENTS`, `DOWSEDB_QUERIES`.
+- Search and output: `DOWSEDB_MODE`, `DOWSEDB_PRECISION`, `DOWSEDB_RERANK`,
+  `DOWSEDB_TOP_K`, `DOWSEDB_RERANK_DEPTH`, `DOWSEDB_CANDIDATE_LIMIT`,
+  `DOWSEDB_RRF_K`, `DOWSEDB_NPROBE`, `DOWSEDB_FUZZY`, `DOWSEDB_PREFIX`,
+  `DOWSEDB_QUERY_LANGUAGE`, `DOWSEDB_SCORES_ONLY`, `DOWSEDB_QUERY`,
+  `DOWSEDB_OUTPUT`, `DOWSEDB_TAG`.
+
+## Usage
+
+```bash
+dowsedb index --documents corpus.jsonl --queries queries.jsonl --db idx.db
+dowsedb search "some query" --db idx.db --mode hybrid --rerank int16
+dowsedb batch-search --db idx.db --mode hybrid --output run.trec
+dowsedb optimize --db idx.db
+```
 """
 
 from __future__ import annotations
@@ -140,6 +163,25 @@ def _index_files(index, args, documents, queries):
 
 
 def cmd_index(args: argparse.Namespace) -> int:
+    """Run the `dowsedb index` subcommand.
+
+    Opens the target index and ingests documents and/or queries from the
+    JSONL paths specified in `args`.
+
+    Args:
+        args (argparse.Namespace): Parsed CLI arguments for `index`.
+
+    Returns:
+        int: `0` on success, or `1` when neither `--documents` nor `--queries`
+            was supplied.
+
+    Raises:
+        SystemExit: If `--sync-url` or `--auth-token` is set without
+            `--backend libsql`.
+        ValueError: If index options or input embeddings are invalid.
+        KeyError: If an input row misses a required field.
+        OSError: If an input file cannot be read.
+    """
     if not args.documents and not args.queries:
         print("dowsedb index: nothing to do -- pass --documents and/or --queries", file=sys.stderr)
         return 1
@@ -149,6 +191,22 @@ def cmd_index(args: argparse.Namespace) -> int:
 
 
 def cmd_optimize(args: argparse.Namespace) -> int:
+    """Run the `dowsedb optimize` subcommand.
+
+    Compacts Tantivy full-text segments and memory-mapped vector/IVF sidecars
+    for the target database.
+
+    Args:
+        args (argparse.Namespace): Parsed CLI arguments for `optimize`.
+
+    Returns:
+        int: `0` on success.
+
+    Raises:
+        SystemExit: If `--sync-url` or `--auth-token` is set without
+            `--backend libsql`.
+        sqlite3.OperationalError: If the database cannot be written.
+    """
     with _open_index(args, attach_model=False) as index:
         index.optimize()
     return 0
@@ -171,6 +229,23 @@ def _search_options(args: argparse.Namespace) -> dict:
 
 
 def cmd_search(args: argparse.Namespace) -> int:
+    """Run the `dowsedb search` subcommand.
+
+    Executes one query against the index and prints a JSON array of hits to
+    standard output.
+
+    Args:
+        args (argparse.Namespace): Parsed CLI arguments for `search`.
+
+    Returns:
+        int: `0` on success.
+
+    Raises:
+        SystemExit: If `--sync-url` or `--auth-token` is set without
+            `--backend libsql`.
+        ValueError: If search options are invalid.
+        RuntimeError: If dense search requires a missing vector index or model.
+    """
     with _open_index(args) as index:
         results = index.search(args.query, **_search_options(args))
         _print_results(results)
@@ -178,6 +253,26 @@ def cmd_search(args: argparse.Namespace) -> int:
 
 
 def cmd_batch_search(args: argparse.Namespace) -> int:
+    """Run the `dowsedb batch-search` subcommand.
+
+    Executes every stored query in the index and writes a 6-column TREC run
+    file to `args.output`.
+
+    Args:
+        args (argparse.Namespace): Parsed CLI arguments for `batch-search`.
+
+    Returns:
+        int: `0` when a run file was written, or `1` when the index has no
+            stored queries.
+
+    Raises:
+        SystemExit: If `--sync-url` or `--auth-token` is set without
+            `--backend libsql`.
+        ValueError: If search options are invalid or a query lacks required
+            text or embeddings.
+        RuntimeError: If dense search requires a missing vector index or model.
+        OSError: If the TREC output file cannot be written.
+    """
     with _open_index(args) as index:
         run = _run_batch_search(index, args)
     return 0 if run is not None else 1
@@ -205,11 +300,27 @@ def _run_batch_search(index: Index, args: argparse.Namespace):
 
 
 def cmd_auto(args: argparse.Namespace) -> int:
-    """Environment-driven pipeline for the Docker image's default command:
-    index whatever input files are present, then either answer one ad-hoc
-    query or batch-search whatever queries ended up stored -- so the same
-    invocation handles "index + search fresh data" and "query an existing
-    index" without the caller having to pick a subcommand."""
+    """Run the environment-driven `dowsedb auto` pipeline.
+
+    This is the default Docker command. It indexes any existing files at
+    `args.documents` and `args.queries`, then answers `args.query` as JSON if
+    supplied, or runs a batch search when queries are stored in the database.
+
+    Args:
+        args (argparse.Namespace): Parsed CLI arguments for `auto`.
+
+    Returns:
+        int: `0` on success (or when idle with nothing to do), or `1` if batch
+            search fails to produce a run.
+
+    Raises:
+        SystemExit: If `--sync-url` or `--auth-token` is set without
+            `--backend libsql`.
+        ValueError: If indexing or search options are invalid.
+        RuntimeError: If dense search requires a missing vector index or model.
+        OSError: If input files cannot be read or output files cannot be
+            written.
+    """
     documents = args.documents if args.documents and Path(args.documents).is_file() else None
     queries = args.queries if args.queries and Path(args.queries).is_file() else None
 
@@ -450,6 +561,21 @@ def _add_search_args(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level `argparse.ArgumentParser` for `dowsedb`.
+
+    Reads `DOWSEDB_*` environment variables for default values so explicit CLI
+    flags always override environment settings.
+
+    Returns:
+        argparse.ArgumentParser: Configured parser with `index`, `optimize`,
+            `search`, `batch-search`, and `auto` subcommands.
+
+    Raises:
+        ValueError: If a numeric `DOWSEDB_*` environment variable cannot be
+            parsed as an integer.
+        argparse.ArgumentTypeError: If `DOWSEDB_RERANK` or `DOWSEDB_FUZZY`
+            holds an invalid value.
+    """
     parser = argparse.ArgumentParser(
         prog="dowsedb", description="Lexical, semantic, and hybrid search over a SQLite index."
     )
@@ -524,6 +650,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse CLI arguments and run the selected subcommand.
+
+    Args:
+        argv (list[str] | None): Optional argument list. When `None`, reads
+            `sys.argv[1:]`.
+
+    Returns:
+        int: Process exit code (`0` on success, non-zero on error).
+
+    Raises:
+        SystemExit: If argument parsing fails, `--help` is requested, or
+            backend flags conflict.
+    """
     parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)

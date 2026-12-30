@@ -1,4 +1,9 @@
-"""Stored/encoded query-vector resolution and streaming SQLite fallback scoring."""
+"""Stored and encoded query vector resolution and streaming SQLite fallback scoring.
+
+This module resolves query IDs and compatible stored query vectors before
+calling an embedding model, checks document vector dimensions, and scores
+vectors directly from SQLite when reading inside an uncommitted transaction.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +11,7 @@ import heapq
 import sqlite3
 from itertools import repeat
 from math import isfinite
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -14,6 +20,9 @@ from ..storage.sqlite import chunks, stored_query_texts, table_exists
 from ..vector.matrix import workspace
 from .precision import NUMPY_DTYPE, POPCOUNT_U8, PRECISIONS, valid_distance
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+
 
 def _has_query_sources(stored: dict, needed: set[str]) -> bool:
     if needed <= stored.keys() or "float" in stored:
@@ -21,7 +30,18 @@ def _has_query_sources(stored: dict, needed: set[str]) -> bool:
     return "int16" in stored and "float" not in needed
 
 
-def resolve_query_ids(queries: str | list[str] | None, stored_queries) -> list[str]:
+def resolve_query_ids(queries: str | list[str] | None, stored_queries: Iterable[str]) -> list[str]:
+    """Normalize a `batch_search` query selector into a list of string query IDs.
+
+    Args:
+        queries (str | list[str] | None): Single query ID, list of query IDs,
+            or `None` to select all stored query IDs.
+        stored_queries (Iterable[str]): Iterable of query IDs stored in the
+            database.
+
+    Returns:
+        list[str]: Ordered list of query IDs to execute.
+    """
     if queries is None:
         return list(stored_queries)
     if isinstance(queries, str):
@@ -30,6 +50,20 @@ def resolve_query_ids(queries: str | list[str] | None, stored_queries) -> list[s
 
 
 def require_vector_dim(conn: sqlite3.Connection, precision: str) -> int | None:
+    """Return the document vector dimension for `precision`, or `None` if empty.
+
+    Args:
+        conn (sqlite3.Connection): Active SQLite or `libsql` connection.
+        precision (str): Canonical vector precision name.
+
+    Returns:
+        int | None: Stored vector dimension, or `None` when the `documents`
+            table has no rows.
+
+    Raises:
+        RuntimeError: If documents exist in SQLite but no vector table exists
+            for `precision`.
+    """
     dim = vector_storage.vector_dimension(conn, f"vec_documents_{precision}")
     if dim is not None:
         return dim
@@ -38,7 +72,25 @@ def require_vector_dim(conn: sqlite3.Connection, precision: str) -> int | None:
     raise RuntimeError(f"The documents collection has no {precision} vector index")
 
 
-def resolve_query_blob(precision: str, vectors: dict, dim: int) -> bytes:
+def resolve_query_blob(precision: str, vectors: Mapping[str, bytes], dim: int) -> bytes:
+    """Return a query vector BLOB encoded at `precision` with dimension `dim`.
+
+    Uses a stored BLOB at `precision` when present; otherwise re-encodes from
+    `"float"` or `"int16"` in `vectors`.
+
+    Args:
+        precision (str): Target canonical vector precision.
+        vectors (Mapping[str, bytes]): Available `{precision: blob}` entries
+            for the query.
+        dim (int): Expected vector component count.
+
+    Returns:
+        bytes: Validated query vector BLOB in `precision` format.
+
+    Raises:
+        sqlite3.OperationalError: If the vector length does not match `dim`.
+        KeyError: If no compatible source precision exists in `vectors`.
+    """
     if precision in vectors:
         value = vectors[precision]
         if len(value) != vector_storage.byte_size(precision, dim):
@@ -112,8 +164,29 @@ def _encode_missing_vectors(model, queries, vectors, precisions):
     return vectors
 
 
-def resolve_query_vectors(conn: sqlite3.Connection, model, queries, precisions):
-    """Use indexed vectors first; encode the remaining texts in one model call."""
+def resolve_query_vectors(
+    conn: sqlite3.Connection,
+    model: Any,
+    queries: Sequence[tuple[str | None, str | None]],
+    precisions: set[str],
+) -> list[dict[str, bytes]]:
+    """Resolve stored query vectors first, then encode missing texts in one batch.
+
+    Args:
+        conn (sqlite3.Connection): Active SQLite or `libsql` connection.
+        model (Any): Attached embedding model with `encode_queries()`, or `None`.
+        queries (Sequence[tuple[str | None, str | None]]): `(query_id, text)`
+            pairs to resolve.
+        precisions (set[str]): Required canonical precision names.
+
+    Returns:
+        list[dict[str, bytes]]: Per-query `{precision: blob}` dictionaries.
+
+    Raises:
+        ValueError: If a query has neither a compatible vector nor text, or if
+            the model returns a mismatched number of vectors.
+        RuntimeError: If a query needs encoding and `model` is `None`.
+    """
     query_ids = [query_id for query_id, _ in queries if query_id is not None]
     available = (
         {precision for precision in PRECISIONS if table_exists(conn, f"vec_queries_{precision}")}
@@ -146,8 +219,37 @@ def _batch_vectors_for_group(model, batch, stored_map, precisions):
 
 
 def iter_batch_query_inputs(
-    conn: sqlite3.Connection, model, decode_payload, ids, precisions, *, need_text: bool = True
-):
+    conn: sqlite3.Connection,
+    model: Any,
+    decode_payload: Callable[[Any], Any],
+    ids: Sequence[str],
+    precisions: set[str],
+    *,
+    need_text: bool = True,
+) -> Iterator[tuple[str, str | None, dict[str, bytes] | None]]:
+    """Yield `(query_id, text, vectors)` tuples in groups of 32 queries.
+
+    Fetches compatible stored vectors before reading query text or invoking
+    `model.encode_queries()`.
+
+    Args:
+        conn (sqlite3.Connection): Active SQLite or `libsql` connection.
+        model (Any): Attached embedding model, or `None`.
+        decode_payload (Callable[[Any], Any]): JSON decoder for stored payloads.
+        ids (Sequence[str]): Ordered query IDs to stream.
+        precisions (set[str]): Required vector precisions (empty for lexical
+            search without reranking).
+        need_text (bool): Always load stored query text when `True`.
+
+    Yields:
+        tuple[str, str | None, dict[str, bytes] | None]: Query ID, stored text
+            (when loaded), and `{precision: blob}` mapping (or `None`).
+
+    Raises:
+        ValueError: If a query lacks both compatible vectors and text, or if
+            the model returns a mismatched vector count.
+        RuntimeError: If encoding is needed and `model` is `None`.
+    """
     available = (
         {precision for precision in PRECISIONS if table_exists(conn, f"vec_queries_{precision}")}
         if precisions
@@ -170,11 +272,30 @@ def stream_candidate_scores(
     table: str,
     precision: str,
     blob: bytes,
-    ids,
+    ids: Sequence[str] | None,
     limit: int,
     key: str = "d.id",
-):
-    """Streaming fallback scorer used inside uncommitted caller transactions."""
+) -> list[tuple[str, int | float]]:
+    """Stream and score document vectors directly from SQLite.
+
+    Used as the fallback scorer when reading inside an uncommitted caller
+    transaction so uncommitted inserts and updates are reflected accurately.
+
+    Args:
+        conn (sqlite3.Connection): Active SQLite or `libsql` connection.
+        table (str): Vector table name (for example `"vec_documents_int16"`).
+        precision (str): Canonical vector precision name.
+        blob (bytes): Encoded query vector BLOB matching `precision`.
+        ids (Sequence[str] | None): Optional candidate filter values, or `None`
+            to scan all documents.
+        limit (int): Maximum number of hits to keep.
+        key (str): SQL column name matched against `ids`.
+
+    Returns:
+        list[tuple[str, int | float]]: Ranked `(doc_id, score)` pairs ordered
+            by smallest Hamming distance or largest cosine similarity, with
+            ties broken by ascending document ID.
+    """
     query_vector = np.frombuffer(blob, NUMPY_DTYPE[precision])
     select = f"SELECT d.id, v.embedding FROM documents d CROSS JOIN {table} v ON v.rowid=d.rowid"
     fetch_width = max(1, workspace(conn) // (2 * len(blob)))
